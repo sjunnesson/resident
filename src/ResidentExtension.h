@@ -6,6 +6,7 @@ struct lua_State;
 
 namespace Resident {
 
+class DispatchGuard;
 class LuaModule;
 class Sandbox;
 
@@ -30,6 +31,13 @@ public:
   // has work of the firmware's own to do with no app — LvglModule once a
   // system layer is in use — answers true, and is updated every loop too.
   virtual bool runsWithoutApp() const { return false; }
+
+  // The sandbox's execution guard, handed over before begin(). An extension
+  // that runs app Lua from its own C code (a library's callbacks, run from
+  // update()) keeps it and holds a GuardedDispatch around that code, so the
+  // Lua runs under the same deadline as a tick
+  // (ResidentGuardedDispatch.h). Default: not needed.
+  virtual void setDispatchGuard(DispatchGuard* guard) { (void)guard; }
   virtual ~Extension() = default;
 
   // RTTI-free downcast: returns non-null only for Driver subclasses.

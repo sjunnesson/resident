@@ -30,7 +30,8 @@ The environment is a sandbox: there is no `os`, `io`, `require`, `load`,
 `__gc` (apps get no finalizers), `getmetatable` returns nil for a userdata
 such as a widget, and `collectgarbage` takes only `"collect"`, `"count"`,
 `"step"` and `"isrunning"`. Each callback runs under a wall-clock
-deadline — an unbounded loop aborts that dispatch, not the device. `pcall`
+deadline — an unbounded loop aborts that dispatch, not the device. That
+includes every `lvgl` callback (timers, anims, events). `pcall`
 cannot catch the abort, a coroutine cannot outrun it, and an app that hits it
 three times in 30 seconds is suspended.
 

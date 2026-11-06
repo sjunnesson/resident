@@ -49,7 +49,7 @@ void loop()  { sandbox.loop(); }
 | `tickIntervalMs` | `uint16_t` | `100` | How often `on_tick` (and a winning overlay's `onDraw`) runs, in ms. A board whose display and CPU keep up can tick faster: `33` for ~30 FPS. Apps get the real gap as `dt_ms`; one that moves a fixed step per tick runs faster on such a board. `0` means the default. |
 | `openUnsafeLibs` | `bool` | `false` | Give the app environment the full Lua stdlib. The default removes `os`/`io`/`package`/`require`/`load`/`dofile`/`loadstring`/`loadfile`/`debug` and `string.dump`. Setting it gives apps `load` with its default mode, which loads binary chunks: only for builds whose apps are trusted. Either way, `setmetatable`, `getmetatable` and `collectgarbage` are the narrowed versions in `src/ResidentAppBaseLib.h`: no `__gc` metatables, no userdata metatables, no lasting collector changes. With the unsafe libraries open the app can reach the global table itself (`debug`, `load`'s default environment, `package.loaded`), so the [app environment](#the-app-environment) is no boundary. |
 | `freshAppEnvironment` | `bool` | `true` | Give every `loadApp` a fresh [app environment](#the-app-environment) built from the pristine globals — nothing from the previous app survives except the store slot. Set `false` for builds whose apps need globals to persist across loads: the previous app's environment then carries over. |
-| `executionDeadlineMs` | `uint32_t` | `1000` | Per-dispatch **wall-clock** hard deadline, in milliseconds (init / one tick / one event / one chunk / each framework hook). No Lua hook is installed at dispatch start; a one-shot timer installs a stopping hook once the deadline passes. Over-deadline aborts the dispatch with a `runtime_error` (`execution deadline exceeded (N ms)`); the app survives, and the hook keeps raising until the dispatch returns, in every coroutine. The third abort inside 30 s suspends the app (`app_throttled`). Available on every platform; `0` = no hard guard. |
+| `executionDeadlineMs` | `uint32_t` | `1000` | Per-dispatch **wall-clock** hard deadline, in milliseconds (init / one tick / one event / one chunk / each framework hook / each extension's guarded scope, such as one LVGL pump). No Lua hook is installed at dispatch start; a one-shot timer installs a stopping hook once the deadline passes. Over-deadline aborts the dispatch with a `runtime_error` (`execution deadline exceeded (N ms)`); the app survives, and the hook keeps raising until the dispatch returns, in every coroutine. The third abort inside 30 s suspends the app (`app_throttled`). Available on every platform; `0` = no hard guard. |
 | `executionSoftDeadlineMs` | `uint32_t` | `0` | Per-dispatch **wall-clock** soft deadline, in milliseconds. A dispatch that outlives it is reported — a rate-limited `[WARN]` line (`log.warn`'s) plus a `slow_dispatch` telemetry event — and allowed to finish. Measured at disarm, so it also covers time spent inside a blocking C binding, where no Lua hook fires. Independent of `executionDeadlineMs` and available on every platform; `0` = no reporting. |
 | `luaArenaRegions` | `uint8_t` | `8` | How many 256 KB regions of PSRAM the Lua heap's small-object arena may hold (`ResidentSlabAlloc.h`). Blocks of up to 512 bytes come from it, with no lock and no per-object header; larger ones, and everything past the cap, from the system allocator. A region is taken when needed and returned when it empties. `0` = no arena. Ignored on an ESP32 without PSRAM, which never has one. |
 | `fastTrig` | `bool` | `true` | On an ESP32, `math.sin`/`math.cos` reduce an argument between 200 and 2^20 in magnitude themselves (`ResidentFastTrig.h`), where newlib is about twenty times slower than for a small one. Within 2 ulp of the true value, so not always newlib's float. `false` = newlib's results bit for bit. No effect on a host build. |
@@ -420,6 +420,7 @@ Include with:
 | `onAppReset()` | no-op | Called before each new app is compiled |
 | `onAppRunning(bool running)` | no-op | Called when an app starts or resumes (`true`), and when it stops or is suspended (`false`) |
 | `runsWithoutApp() const` | `false` | `update()` runs every loop for the system roles and, for any other extension, only while an app is loaded. Answer `true` to be updated with no app too, for work of the firmware's own (`LvglModule` does once a [system layer](#the-system-layer) is in use) |
+| `setDispatchGuard(DispatchGuard* guard)` | no-op | Hands over the sandbox's execution guard, before `begin()`. An extension that calls app Lua from its own C code keeps it for a `GuardedDispatch` (see [The execution guard](#the-execution-guard)) |
 
 ### Idempotent early init
 
@@ -1069,7 +1070,7 @@ Handle methods (colon-call), matching LovyanGFX names/argument orders: `fillScre
 
 ### `lvgl` module (optional)
 
-Retained-mode UI from Lua — LVGL 9 through the [Inanimate luavgl fork](https://github.com/inanimate-tech/luavgl)'s display-scoped binding. Present only when the firmware names registered panel targets in an `LvglModule` and lists it in `SandboxConfig::extensions`. Opt-in like the lgfx module, with an extra requirement: the board's own build must supply LVGL and luavgl (`lib_deps`). There is **no glue driver to write**: the module owns `lv_init`, the `millis` tick source, the `lv_display_t` over the board's [`PanelTarget`](#residentrendertargets), its draw buffers, the flush callback, the `lv_timer_handler` pump and the app-reset tree wipe. See `examples/m5stick-demo`'s `m5stick-lvgl` env for the full wiring.
+Retained-mode UI from Lua — LVGL 9 through the [Inanimate luavgl fork](https://github.com/inanimate-tech/luavgl)'s display-scoped binding. Present only when the firmware names registered panel targets in an `LvglModule` and lists it in `SandboxConfig::extensions`. Opt-in like the lgfx module, with an extra requirement: the board's own build must supply LVGL and luavgl (`lib_deps`). There is **no glue driver to write**: the module owns `lv_init`, the `millis` tick source, the `lv_display_t` over the board's [`PanelTarget`](#residentrendertargets), its draw buffers, the flush callback, the `lv_timer_handler` pump (run under the execution guard, so every luavgl callback is held to the dispatch deadline: see [The execution guard](#the-execution-guard)) and the app-reset tree wipe. See `examples/m5stick-demo`'s `m5stick-lvgl` env for the full wiring.
 
 ```cpp
 #include <ResidentLvglModule.h>   // not pulled in by Resident.h
@@ -1440,7 +1441,7 @@ Errors in framework hooks are contained like app errors (`runtime_error`, dispat
 
 ## The execution guard
 
-Every protected Lua call — `init`, one tick, one event, one chunk, each framework hook — runs inside an arm/disarm pair. Exceeding the guard aborts *that dispatch* with a `runtime_error`; the app and the device carry on. Nested protected calls share the outermost dispatch's guard, so an inner call never gets a fresh deadline.
+Every protected Lua call — `init`, one tick, one event, one chunk, each framework hook, each extension's guarded scope (below) — runs inside an arm/disarm pair. Exceeding the guard aborts *that dispatch* with a `runtime_error`; the app and the device carry on. Nested protected calls share the outermost dispatch's guard, so an inner call never gets a fresh deadline.
 
 `SandboxConfig::executionDeadlineMs` is the hard guard: a wall-clock deadline in milliseconds, defaulting to `1000`, with `0` leaving the dispatch unguarded. It is available on every platform — a one-shot `esp_timer` on device, a worker thread on host.
 
@@ -1454,6 +1455,17 @@ Once installed, the hook raises on every instruction until the dispatch returns,
 - Lua that runs while the abort unwinds stops at its first instruction. That covers `__close` handlers and `__gc` finalizers.
 - A Lua `xpcall` message handler is not called once the deadline has passed. The error passes through as it is. Otherwise each handler would raise inside the raise that called it, nesting C frames until Lua's C-stack limit. A C handler such as `debug.traceback` is still called.
 - Coroutines are covered too. A Lua hook belongs to one thread, so the sandbox wraps `coroutine.resume`, `coroutine.wrap` and `coroutine.close` to track which thread is running. The timer hooks that thread, and a coroutine resumed after the deadline is hooked before it runs. This holds wherever the coroutine was created: before the dispatch, during it, or inside another coroutine.
+
+**Extensions that call app Lua.** An extension can run app Lua from its own C code, outside any of the sandbox's calls: a graphics library's timer, animation, event and input callbacks, or a widget's per-frame function, all run from the extension's `update()`. That is app code too. The sandbox hands every extension a `DispatchGuard` before `begin()` (`Extension::setDispatchGuard`), and the extension holds a `GuardedDispatch` (`ResidentGuardedDispatch.h`) over the stretch of C code that may call into Lua:
+
+```cpp
+void update() override {
+  Resident::GuardedDispatch dispatch(_guard, "mylib");
+  mylib_run_callbacks();
+}
+```
+
+The scope is one dispatch with one deadline, however many callbacks run inside it, so N runaway callbacks cost one deadline rather than N: once it has passed, the callback that is running stops at its next instruction and each later one at its first. The C code must reach Lua only through a protected call (`lua_pcall`), so that the abort ends inside that call and the library sees an ordinary failed call; nothing longjmps out of the library. A scope the deadline ended is reported once, as a `runtime_error` naming the source (`mylib: execution deadline exceeded (N ms)`, rate-limited like `on_tick`'s), and counts toward throttling like an aborted tick. Scopes nest, joining the outermost dispatch. `LvglModule` runs each `lv_timer_handler` pump as one such scope (source `lvgl`), so every luavgl callback and every widget's per-frame Lua runs under the deadline; its 5 ms period check comes first, so a loop pass that does not pump arms nothing.
 
 **Throttling.** An app that keeps running into the deadline costs the loop a whole deadline every time. The third hard abort inside 30 seconds (`HARD_ABORT_LIMIT` inside `HARD_ABORT_WINDOW_MS`) suspends the app with `suspendApp()`. It emits an `app_throttled` telemetry event and a `[WARN]` line. The app stays suspended until the next app load or a `resumeApp()`; overlay churn does not resume it. Each app load clears the count.
 
