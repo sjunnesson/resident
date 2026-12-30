@@ -1052,13 +1052,13 @@ void Sandbox::handleSystemMessage(const char* transportName, const char* type,
   if (strcmp(type, "app") == 0) {
     const char* code = doc["code"];
     if (code) {
-      // Store scoping: the server's app identity for the Lua store slot.
-      // Missing storeNs = shared default "app". A namespace different from
-      // the persisted one clears the slot (see StoreModule::setNamespace).
-      _storeModule.setNamespace(doc["storeNs"] | "app");
       // Optional server-stamped generation id → ctx.generation_id in Lua.
       _nextGenerationId = doc["generationId"] | "";
-      loadApp(code);
+      // Store scoping: the server's app identity for the Lua store slot.
+      // Missing storeNs = shared default "app". A namespace different from
+      // the persisted one clears the slot, or loads that app's own set (see
+      // StoreModule::setNamespace).
+      loadApp(code, doc["storeNs"] | "app");
     }
     return;
   }
@@ -2706,9 +2706,8 @@ void Sandbox::dispatchMessage(const char* transportName,
       // Same storeNs/generationId handling as the system channel — this
       // path also applies stashed deferred loads, which carry the full
       // original doc.
-      _storeModule.setNamespace(doc["storeNs"] | "app");
       _nextGenerationId = doc["generationId"] | "";
-      loadApp(code);
+      loadApp(code, doc["storeNs"] | "app");
     }
     return;
   }
@@ -3168,12 +3167,13 @@ void Sandbox::benchmarkExecutionGuard()
 }
 #endif
 
-void Sandbox::loadApp(const char* luaCode)
+void Sandbox::loadApp(const char* luaCode, const char* storeNs)
 {
-  loadAppInternal(luaCode, /*persistOnSuccess=*/true);
+  loadAppInternal(luaCode, storeNs, /*persistOnSuccess=*/true);
 }
 
-bool Sandbox::loadAppInternal(const char* luaCode, bool persistOnSuccess)
+bool Sandbox::loadAppInternal(const char* luaCode, const char* storeNs,
+                              bool persistOnSuccess)
 {
   // A quarantined app is refused before anything is torn down: whatever the
   // device shows (the "App paused" idle screen, a running app) stays as it is.
@@ -3217,7 +3217,9 @@ bool Sandbox::loadAppInternal(const char* luaCode, bool persistOnSuccess)
   // its point. App unload is a flush boundary instead: any dirty state the
   // outgoing app left is persisted now, not after the debounce quiet.
   // (The once-per-key store_full gate does reset: a new app gets fresh
-  // rejection reports.)
+  // rejection reports.) Only here does the slot become another app's: a load
+  // refused above leaves the running app with its own.
+  if (storeNs) _storeModule.setNamespace(storeNs);
   _storeModule.flush();
   _storeModule.resetRejections();
 
@@ -3263,7 +3265,9 @@ bool Sandbox::loadAppInternal(const char* luaCode, bool persistOnSuccess)
 
   // Persist only an app we know loaded cleanly, and never re-persist a restore.
   if (persistOnSuccess && loadedOk && _config.persistApps && _store) {
-    if (!_store->save(luaCode, strlen(luaCode))) {
+    if (_store->save(luaCode, strlen(luaCode))) {
+      _storeModule.appSaved();
+    } else {
       emitTelemetry("persist_too_big");
     }
   }
@@ -3635,7 +3639,8 @@ void Sandbox::finishBootCountdown()
   if (src.isEmpty()) return;
 
   // Restore through the normal load path, but never re-persist a restore.
-  bool ok = loadAppInternal(src.c_str(), /*persistOnSuccess=*/false);
+  const String storeNs = _storeModule.savedNamespace();
+  bool ok = loadAppInternal(src.c_str(), storeNs.c_str(), /*persistOnSuccess=*/false);
   if (ok) {
     emitTelemetry("app_restored");
     // Repaint the resting idle screen (clears the countdown). On devices whose

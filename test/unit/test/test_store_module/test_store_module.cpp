@@ -1,8 +1,10 @@
 // Lua `store` module: app-scoped persistent KV slot. Survives
-// loadApp (same namespace) and reboot; a different storeNs clears it;
+// loadApp (same namespace) and reboot; a different storeNs clears it, or,
+// where the PersistentStore keeps a set per app, loads that app's own;
 // write-through to the PersistentStore is debounced plus flushed on app
 // unload; 2KB budget with no partial writes.
 #include <unity.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,23 @@ public:
   }
   String loadStore() override { return storeBlob; }
   void clearStore() override { storeBlob = String(); }
+
+  // a set per app: off unless a test turns it on before build()
+  bool perApp = false;
+  bool full = false;               // no room for another write
+  int saveSetCalls = 0;
+  std::map<std::string, std::string> sets;
+  bool storesPerApp() override { return perApp; }
+  bool saveStoreFor(const char* ns, const char* json, size_t len) override {
+    saveSetCalls++;
+    if (full) return false;
+    sets[ns] = std::string(json, len);
+    return true;
+  }
+  String loadStoreFor(const char* ns) override {
+    auto at = sets.find(ns);
+    return at == sets.end() ? String() : String(at->second);
+  }
 
   String appValue;
 };
@@ -225,6 +244,134 @@ void test_store_keys_and_clear(void) {
   TEST_ASSERT_NOT_NULL(strstr(store->storeBlob.c_str(), "\"kv\":{}"));
 }
 
+// ── A set per app ─────────────────────────────────────────────────────────
+
+void reboot() {
+  delete sandbox;
+  sandbox = nullptr;
+  build();
+}
+
+void test_each_app_comes_back_to_its_own_set(void) {
+  store->perApp = true;
+  build();
+  loadAppNs(IDLE_APP, "pond");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 7)"));
+  loadAppNs(READER_APP, "timer");              // another app: nothing of the pond's
+  TEST_ASSERT_TRUE(sandbox->luaGlobalBoolForTest("got_is_nil"));
+  TEST_ASSERT_EQUAL_STRING("timer", sandbox->storeNamespace().c_str());
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 3)"));
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_EQUAL_INT(7, sandbox->luaGlobalIntForTest("got"));
+  loadAppNs(READER_APP, "timer");
+  TEST_ASSERT_EQUAL_INT(3, sandbox->luaGlobalIntForTest("got"));
+  TEST_ASSERT_EQUAL_STRING("{\"ns\":\"pond\",\"kv\":{\"count\":7}}",
+                           store->sets["pond"].c_str());
+}
+
+// Flash wears, and a device may switch apps many times a day: a switch
+// writes only what an app changed. (The saved app's name is the exception.)
+void test_a_switch_writes_only_what_changed(void) {
+  store->perApp = true;
+  build();
+  loadAppNs(IDLE_APP, "a");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('x', 1)"));
+  loadAppNs(IDLE_APP, "b");
+  TEST_ASSERT_EQUAL_INT(1, store->saveSetCalls);
+  loadAppNs(IDLE_APP, "a");
+  loadAppNs(IDLE_APP, "b");
+  pump(20);
+  TEST_ASSERT_EQUAL_INT(1, store->saveSetCalls);
+  TEST_ASSERT_EQUAL_INT(1, (int)store->sets.size());   // b kept nothing
+}
+
+void test_a_cleared_set_stays_cleared(void) {
+  store->perApp = true;
+  build();
+  loadAppNs(IDLE_APP, "a");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 1)"));
+  loadAppNs(IDLE_APP, "b");
+  loadAppNs(IDLE_APP, "a");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.clear()"));
+  loadAppNs(IDLE_APP, "b");
+  loadAppNs(READER_APP, "a");
+  TEST_ASSERT_TRUE(sandbox->luaGlobalBoolForTest("got_is_nil"));
+}
+
+// The saved app starts again at a reboot with its own values, whatever was
+// loaded after it: here an app that never compiled, so was never saved.
+void test_the_saved_app_reboots_to_its_own_set(void) {
+  store->perApp = true;
+  build();
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 42)"));
+  loadAppNs("this is not lua(", "broken");
+  TEST_ASSERT_FALSE(sandbox->isAppRunning());
+  TEST_ASSERT_EQUAL_STRING("broken", sandbox->storeNamespace().c_str());
+
+  reboot();
+  pump(200);                                   // past the boot countdown
+  TEST_ASSERT_TRUE(sandbox->isAppRunning());
+  TEST_ASSERT_EQUAL_STRING("pond", sandbox->storeNamespace().c_str());
+  TEST_ASSERT_EQUAL_INT(42, sandbox->luaGlobalIntForTest("got"));
+}
+
+// The host's own loads: with a name as over the wire, without one as ever.
+void test_loadapp_takes_a_name(void) {
+  store->perApp = true;
+  build();
+  sandbox->loadApp(IDLE_APP, "own");
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 9)"));
+  sandbox->loadApp(READER_APP);                // no name: the set that is loaded
+  TEST_ASSERT_EQUAL_INT(9, sandbox->luaGlobalIntForTest("got"));
+  sandbox->loadApp(READER_APP, "other");
+  TEST_ASSERT_TRUE(sandbox->luaGlobalBoolForTest("got_is_nil"));
+  sandbox->loadApp(READER_APP, "own");
+  TEST_ASSERT_EQUAL_INT(9, sandbox->luaGlobalIntForTest("got"));
+}
+
+// A device whose firmware had the one slot until now keeps what is in it.
+void test_the_single_slot_moves_to_a_set_once(void) {
+  const char* before = "{\"ns\":\"pond\",\"kv\":{\"count\":5}}";
+  store->perApp = true;
+  store->storeBlob = String(before);
+  build();
+  TEST_ASSERT_EQUAL_STRING(before, store->sets["pond"].c_str());
+  TEST_ASSERT_EQUAL_STRING("{\"ns\":\"pond\"}", store->storeBlob.c_str());
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_EQUAL_INT(5, sandbox->luaGlobalIntForTest("got"));
+
+  // Not again, over what the app has saved since.
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 6)"));
+  pump(20);
+  store->storeBlob = String(before);
+  reboot();
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_EQUAL_INT(6, sandbox->luaGlobalIntForTest("got"));
+  TEST_ASSERT_EQUAL_STRING("{\"ns\":\"pond\"}", store->storeBlob.c_str());
+}
+
+void test_a_slot_that_cannot_move_is_kept(void) {
+  const char* before = "{\"ns\":\"pond\",\"kv\":{\"count\":5}}";
+  store->perApp = true;
+  store->full = true;
+  store->storeBlob = String(before);
+  build();
+  TEST_ASSERT_EQUAL_STRING(before, store->storeBlob.c_str());
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_EQUAL_INT(5, sandbox->luaGlobalIntForTest("got"));
+}
+
+// A store may key its sets by less than the name. What it hands back for a
+// name that isn't in the blob is someone else's.
+void test_another_apps_set_under_the_same_key_is_not_taken(void) {
+  store->perApp = true;
+  store->sets["pond"] = "{\"ns\":\"dnop\",\"kv\":{\"count\":5}}";
+  build();
+  loadAppNs(READER_APP, "pond");
+  TEST_ASSERT_TRUE(sandbox->luaGlobalBoolForTest("got_is_nil"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_store_scalar_round_trips);
@@ -236,5 +383,13 @@ int main(int, char**) {
   RUN_TEST(test_store_flushed_on_app_unload);
   RUN_TEST(test_store_keys_and_clear);
   RUN_TEST(test_store_budget_rejected_no_partial_write);
+  RUN_TEST(test_each_app_comes_back_to_its_own_set);
+  RUN_TEST(test_a_switch_writes_only_what_changed);
+  RUN_TEST(test_a_cleared_set_stays_cleared);
+  RUN_TEST(test_the_saved_app_reboots_to_its_own_set);
+  RUN_TEST(test_loadapp_takes_a_name);
+  RUN_TEST(test_the_single_slot_moves_to_a_set_once);
+  RUN_TEST(test_a_slot_that_cannot_move_is_kept);
+  RUN_TEST(test_another_apps_set_under_the_same_key_is_not_taken);
   return UNITY_END();
 }

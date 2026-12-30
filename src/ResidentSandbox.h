@@ -105,8 +105,13 @@ public:
     void setup();
     // loop() already exists for the standalone tick — extended to drive Courier.
 
-    // Load an app from Lua source code
-    void loadApp(const char* luaCode);
+    // Load an app from Lua source code. `storeNs` says which app it is, for its
+    // `store` (what `storeNs` is in a load message: ≤32 chars, "" = "app");
+    // without it the app gets the set that is loaded.
+    void loadApp(const char* luaCode, const char* storeNs = nullptr);
+
+    // Whose `store` is loaded: the `storeNs` of the last load that had one.
+    const String& storeNamespace() const { return _storeModule.storeNamespace(); }
 
     // Run a Lua chunk in the RUNNING app's lua_State: an in-place patch, where
     // loadApp is a restart. The app's globals, timers and event flow survive
@@ -782,7 +787,8 @@ private:
     // App persistence
     PersistentStore* _store = nullptr;
     bool _lastInitOk = false;   // set by compileApp via callInit()
-    bool loadAppInternal(const char* luaCode, bool persistOnSuccess);
+    bool loadAppInternal(const char* luaCode, const char* storeNs,
+                         bool persistOnSuccess);
 
     String _idleScreenTitle;   // optional top line on the idle screen (see setIdleScreenTitle)
 

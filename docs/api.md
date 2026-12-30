@@ -273,7 +273,7 @@ sandbox.setEventSink([](JsonDocument& doc) {
 ### Sandbox controls
 
 ```cpp
-sandbox.loadApp(luaCode);              // compile and run a Lua source string
+sandbox.loadApp(luaCode[, storeNs]);   // compile and run a Lua source string (storeNs: whose `store` it gets)
 sandbox.loadChunk(luaChunk);           // run a chunk in the RUNNING app's state (surgical update)
 sandbox.sendAppEvent(name, dataJson[, channel]); // queue an event to the running app (default channel "driver")
 sandbox.onMessageWithChannel(name, cb); // register a channel slot (see Channel routing)
@@ -302,6 +302,7 @@ sandbox.stopMicStream();               // stop streaming
 sandbox.isMicStreaming();              // true while streaming
 sandbox.setMicStreamSink(fn);          // override the binary frame sink
 sandbox.generationId();                // const String& — ID of the last loaded app
+sandbox.storeNamespace();              // const String& — whose `store` is loaded
 sandbox.setTelemetryCallback(cb);      // wire telemetry JSON to your transport
 sandbox.clearPersistedApp();           // wipe the saved app from the persistent store (and any quarantine)
 sandbox.isAppQuarantined();            // true while a crashing app is held back
@@ -1132,7 +1133,9 @@ An app-scoped **persistent** KV slot of scalars — state here survives `loadApp
 | `store.clear()` | — | Empty the slot |
 | `store.remaining()` | integer | Bytes left in the persisted budget (0 when at/over) |
 
-**Scoping / reset policy:** the slot is namespaced by an app identity the server provides on the load message — `{channel:"system", type:"app", code:"...", storeNs:"<id ≤32 chars>"}`. Loading with the **same** `storeNs` preserves the slot; a **different** `storeNs` clears it first (persisted immediately); missing `storeNs` uses the shared default namespace `"app"`. The namespace is persisted alongside the data, so the policy holds across reboots. Direct C++ `loadApp()` calls leave the namespace unchanged.
+**Scoping / reset policy:** the slot is namespaced by an app identity the server provides on the load message — `{channel:"system", type:"app", code:"...", storeNs:"<id ≤32 chars>"}`. Loading with the **same** `storeNs` preserves the slot; a **different** `storeNs` clears it first (persisted immediately); missing `storeNs` uses the shared default namespace `"app"`. The namespace is persisted alongside the data, so the policy holds across reboots. A direct C++ `loadApp(code)` leaves the namespace unchanged; `loadApp(code, storeNs)` works as the message does. A load that is refused (a [quarantined](#app-quarantine) app) changes nothing.
+
+On a device whose persistent store [keeps a set for every app](#a-set-of-values-per-app), a different `storeNs` clears nothing: the values of the app that leaves are put by under its name, and the app that comes finds its own.
 
 **Budget:** total persisted size (namespace + keys + values, serialized) is capped at `RESIDENT_STORE_JSON_MAX` (default 2048 bytes, build-flag overridable).
 
@@ -1315,6 +1318,21 @@ Config fields related to persistence:
 - `persistentStore` (`Resident::PersistentStore*`, default `nullptr`) — override the backing store; `nullptr` uses NVS on device.
 
 Send `{"type":"forget"}` (or call `clearPersistedApp()`) to wipe the saved app.
+
+#### A set of values per app
+
+The default store keeps the Lua [`store`](#store-module) of one app, so an app that takes another's place clears its values. A custom `PersistentStore` with more room, such as a file system, can keep a set for every app by overriding three methods:
+
+```cpp
+bool storesPerApp() override { return true; }   // asked once, in setup()
+bool saveStoreFor(const char* ns, const char* json, size_t len) override;
+String loadStoreFor(const char* ns) override;   // the blob as it was saved, or an empty String
+```
+
+- `ns` is the app's `storeNs`: at most 32 characters, but any characters, so hash or escape it before it names a file. The blob holds the name as well, and a blob whose name is another app's is not used, so two names with one hash cost values, never mix them.
+- A set is written when the app changed something, by the same debounce as ever. Switching apps writes nothing by itself.
+- `saveStore`/`loadStore` then keep only `{"ns":"..."}`, the name of the saved app, so that after a reboot it starts with its own values even where another app was loaded last. A device that gains `storesPerApp()` with a firmware update moves the set it finds there to its own place, once.
+- How many sets are kept, and which one goes when there are too many, is the store's to decide.
 
 #### App quarantine
 

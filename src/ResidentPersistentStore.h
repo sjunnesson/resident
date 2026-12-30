@@ -38,6 +38,27 @@ public:
   virtual String loadStore() { return String(); }
   virtual void clearStore() {}
 
+  // ── The same, for every app ───────────────────────────────────────────
+  // The slot above has room for one app's values, so an app that takes
+  // another's place clears them. A store with more room (a file system) can
+  // keep a set for each app: return true from storesPerApp(), and an app
+  // that comes back finds what it left. `ns` is the app's `storeNs`, at most
+  // 32 characters, but any characters: hash it before it names a file. The
+  // blob is the one above, {"ns":"...","kv":{...}}, and loadStoreFor returns
+  // it whole, or an empty String. How many sets are kept, and which one goes
+  // when there are too many, is the store's to decide. saveStore/loadStore
+  // then hold only the name that goes with the saved app, {"ns":"..."}; a
+  // set found there from before is moved once. Asked once, in setup().
+  virtual bool storesPerApp() { return false; }
+  virtual bool saveStoreFor(const char* ns, const char* json, size_t len) {
+    (void)ns; (void)json; (void)len;
+    return false;
+  }
+  virtual String loadStoreFor(const char* ns) {
+    (void)ns;
+    return String();
+  }
+
   // ── Third slot: the framework slot (0.8) ──────────────────────────────
   // A single JSON blob {"name":"...","version":N,"code":"..."} holding an
   // over-the-wire framework update, loaded at boot in preference to the

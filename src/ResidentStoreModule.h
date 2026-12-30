@@ -13,6 +13,10 @@
 // reboot. Loading with a DIFFERENT namespace clears the slot first.
 // The namespace is persisted alongside the data.
 //
+// Unless the PersistentStore keeps a set per app (storesPerApp()): then a
+// different namespace puts the slot's set by and loads its own, and an app
+// that comes back finds what it left.
+//
 // Unlike EventsModule, everything here is self-contained (no Sandbox
 // callback needed), so all methods are defined inline — one header, one TU,
 // same build story for native tests and the PlatformIO library.
@@ -66,44 +70,75 @@ public:
   void resetRejections() { _rejectedKeys.clear(); }
 
   // Deliberately NOT clearing on onAppReset — surviving loadApp is the
-  // point. Reset happens only via setNamespace (a different app identity)
+  // point. The set changes only via setNamespace (a different app identity)
   // or Lua store.clear().
 
   // ── Sandbox wiring ──────────────────────────────────────────────────────
 
-  void attach(PersistentStore* store) { _store = store; }
+  void attach(PersistentStore* store) {
+    _store = store;
+    _perApp = store && store->storesPerApp();
+  }
 
-  // Boot: hydrate RAM from the persisted blob {"ns":"...","kv":{...}}.
+  // Boot: hydrate RAM from the persisted blob {"ns":"...","kv":{...}}. With
+  // a set per app this slot holds only the name of the saved app, {"ns":"..."},
+  // and the set is under that name.
   void loadPersisted() {
-    _kv.clear();
-    _kv.to<JsonObject>();
+    emptySet();
     if (!_store) return;
-    String blob = _store->loadStore();
-    if (blob.length() == 0) return;
     JsonDocument doc;
-    if (deserializeJson(doc, blob)) return;   // corrupt blob → start fresh
-    const char* ns = doc["ns"] | "app";
-    _ns = ns;
-    if (doc["kv"].is<JsonObjectConst>()) _kv.set(doc["kv"]);
-    if (!_kv.is<JsonObject>()) _kv.to<JsonObject>();
+    if (!readBlob(_store->loadStore(), doc)) doc.clear();   // corrupt blob → start fresh
+    _ns = doc["ns"] | "app";
+    _savedNs = _ns;
+    const bool hasSet = doc["kv"].is<JsonObjectConst>();
+    if (!_perApp) {
+      if (hasSet) _kv.set(doc["kv"]);
+      return;
+    }
+    // A set still in the slot is from before the store kept one per app. It
+    // moves to its own place, and leaves the slot only once it is there.
+    if (!loadSet() && hasSet) {
+      _kv.set(doc["kv"]);
+      _dirty = true;
+      if (!flush()) return;
+    }
+    if (hasSet) persist(/*nameOnly=*/true);
   }
 
   // App-identity switch (from the system app-load message; ≤32 chars,
-  // longer is truncated). Same ns: no-op, state survives. Different ns:
-  // clear the slot and persist the boundary IMMEDIATELY (not debounced) —
-  // a reboot right after must not resurrect the old app's state.
+  // longer is truncated). Same ns: no-op, state survives. Different ns: the
+  // slot's set is put by under its name and the new app's own is loaded.
+  // Where the store has room for one set only, the slot is cleared, and the
+  // boundary persisted IMMEDIATELY (not debounced) — a reboot right after
+  // must not resurrect the old app's state.
   void setNamespace(const char* ns) {
     String n(ns && ns[0] ? ns : "app");
     if (n.length() > STORE_NS_MAX) n = n.substring(0, STORE_NS_MAX);
     if (n == _ns) return;
+    if (_perApp) {
+      flush();
+      _ns = n;
+      emptySet();
+      loadSet();
+      return;
+    }
     Serial.printf("Resident::Sandbox: store namespace '%s' -> '%s'; slot cleared\n",
                   _ns.c_str(), n.c_str());
     _ns = n;
-    _kv.clear();
-    _kv.to<JsonObject>();
+    emptySet();
     _dirty = true;
     flush();
   }
+
+  // The running app is the saved one from here on. With a set per app its
+  // name is kept, so that at the next boot it comes back to its own set,
+  // whatever was loaded in between (an app that did not start, say).
+  void appSaved() {
+    if (!_perApp || _savedNs == _ns) return;
+    _savedNs = _ns;
+    persist(/*nameOnly=*/true);
+  }
+  const String& savedNamespace() const { return _perApp ? _savedNs : _ns; }
 
   // Debounced write-through: called every Sandbox::loop(). Quiet apps
   // flush STORE_DEBOUNCE_MS after their last mutation; apps that NEVER
@@ -123,22 +158,12 @@ public:
   }
 
   // Persist now if dirty. Called by the debounce, on namespace switches,
-  // and on app unload (loadAppInternal).
-  void flush() {
-    if (!_dirty) return;
+  // and on app unload (loadAppInternal). False: it could not be stored.
+  bool flush() {
+    if (!_dirty) return true;
     _dirty = false;                    // RAM-only builds: nothing to retry
-    if (!_store) return;
-    JsonDocument doc;
-    doc["ns"] = _ns;
-    doc["kv"] = _kv;
-    size_t need = measureJson(doc) + 1;
-    char* blob = (char*)malloc(need);
-    if (!blob) return;
-    serializeJson(doc, blob, need);
-    if (!_store->saveStore(blob, need - 1)) {
-      Serial.println("Resident::Sandbox: store persist failed");
-    }
-    free(blob);
+    if (!_store) return true;
+    return persist(/*nameOnly=*/false);
   }
 
   const String& storeNamespace() const { return _ns; }
@@ -224,8 +249,7 @@ public:
   // ── Lua: store.clear() ──────────────────────────────────────────────────
   int clear(lua_State* L) {
     (void)L;
-    _kv.clear();
-    _kv.to<JsonObject>();
+    emptySet();
     markDirty();
     return 0;
   }
@@ -234,6 +258,8 @@ private:
   PersistentStore* _store = nullptr;
   JsonDocument _kv;              // root is always a JSON object of scalars
   String _ns = "app";            // shared default namespace
+  String _savedNs = "app";       // the saved app's (a set per app only)
+  bool _perApp = false;          // the store keeps a set per app
   bool _dirty = false;
   unsigned long _lastMutationMs = 0;
   unsigned long _dirtySinceMs = 0;   // first dirty moment (max-flush clock)
@@ -252,6 +278,43 @@ private:
   void markDirty() {
     _dirty = true;
     _lastMutationMs = millis();
+  }
+
+  void emptySet() {
+    _kv.clear();
+    _kv.to<JsonObject>();
+  }
+
+  static bool readBlob(const String& blob, JsonDocument& doc) {
+    return blob.length() > 0 && !deserializeJson(doc, blob);
+  }
+
+  // The set kept under _ns, if there is one. The store may keep it under
+  // less than the whole name (a hash, for a file), so the name in the blob
+  // decides whose it is.
+  bool loadSet() {
+    JsonDocument doc;
+    if (!readBlob(_store->loadStoreFor(_ns.c_str()), doc)) return false;
+    if (_ns != (doc["ns"] | "") || !doc["kv"].is<JsonObjectConst>()) return false;
+    _kv.set(doc["kv"]);
+    return true;
+  }
+
+  // Writes the blob: the slot's set where it belongs, or the slot's name alone.
+  bool persist(bool nameOnly) {
+    JsonDocument doc;
+    doc["ns"] = _ns;
+    if (!nameOnly) doc["kv"] = _kv;
+    size_t need = measureJson(doc) + 1;
+    char* blob = (char*)malloc(need);
+    if (!blob) return false;
+    serializeJson(doc, blob, need);
+    const bool ok = _perApp && !nameOnly
+                        ? _store->saveStoreFor(_ns.c_str(), blob, need - 1)
+                        : _store->saveStore(blob, need - 1);
+    if (!ok) Serial.println("Resident::Sandbox: store persist failed");
+    free(blob);
+    return ok;
   }
 
   // Exact size of the persisted blob {"ns":"<ns>","kv":<kv>} without
