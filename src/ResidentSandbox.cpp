@@ -6,6 +6,7 @@
 #include <math.h>
 #include <cassert>
 #include <cstdlib>
+#include <type_traits>
 #include "chipstring.h"
 #include "ResidentNvsStore.h"   // device-only; no-op on native
 #include "ResidentRenderTargets.h"
@@ -34,9 +35,7 @@ extern "C" {
 #include "esp_timer.h"
 #endif
 
-// The Lua heap. Small objects come from the sandbox's SlabArena
-// (ResidentSlabAlloc.h, which says why); the rest, and everything when the
-// arena is off or out of regions, from the system allocator — PSRAM where
+// Where the Lua heap's memory comes from (ResidentLuaHeap.h): PSRAM where
 // there is some, internal RAM on a board without (e.g. ESP32-S3FN8).
 namespace {
 
@@ -64,42 +63,27 @@ void* luaRegionAlloc(size_t n) { return malloc(n); }
 bool luaArenaFits() { return true; }
 #endif
 
-// lua_Alloc. Lua states the old size of every block it frees or resizes, so
-// a system block is told from an arena slot without asking the heap.
-void* luaSlabAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
-  Resident::SlabArena& arena = *static_cast<Resident::SlabArena*>(ud);
-  const size_t kSmall = Resident::SlabArena::kMaxSmall;
-  if (nsize == 0) {
-    if (!ptr) return nullptr;
-    if (arena.owns(ptr)) arena.free(ptr);
-    else luaSysFree(ptr);
-    return nullptr;
-  }
-  if (!ptr) {
-    if (nsize <= kSmall && arena.ready()) {
-      if (void* p = arena.alloc(nsize)) return p;
-    }
-    return luaSysAlloc(nsize);
-  }
-  if (arena.owns(ptr)) {
-    const size_t have = arena.sizeOf(ptr);
-    if (nsize <= have && Resident::SlabArena::slotSize(nsize) == have) return ptr;
-    void* q = nsize <= kSmall ? arena.alloc(nsize) : nullptr;
-    if (!q) q = luaSysAlloc(nsize);
-    // Lua takes a shrink to be infallible; the slot it has is big enough.
-    if (!q) return nsize <= have ? ptr : nullptr;
-    memcpy(q, ptr, osize < nsize ? osize : nsize);
-    arena.free(ptr);
-    return q;
-  }
-  if (nsize <= kSmall && arena.ready()) {
-    if (void* q = arena.alloc(nsize)) {
-      memcpy(q, ptr, osize < nsize ? osize : nsize);
-      luaSysFree(ptr);
-      return q;
-    }
-  }
-  return luaSysRealloc(ptr, nsize);
+// Called for an error raised outside every protected call, on the way to
+// Lua's abort(): the backtrace that follows says where, this says what.
+int luaPanic(lua_State* L) {
+  const char* msg = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1)
+                                                   : "error object is not a string";
+  Serial.printf("Resident::Sandbox: Lua panic: %s\n", msg);
+  return 0;
+}
+
+// The text lua_error leaves when memory ran out: Lua's own error, or the
+// string the string and table libraries' buffers raise in its place
+// (lauxlib's resizebox), perhaps with a position coroutine.wrap put before it.
+constexpr const char kNoMemory[] = "not enough memory";
+bool isMemoryError(lua_State* L, int status) {
+  if (status == LUA_OK) return false;
+  if (status == LUA_ERRMEM) return true;
+  if (lua_type(L, -1) != LUA_TSTRING) return false;
+  size_t len = 0;
+  const char* msg = lua_tolstring(L, -1, &len);
+  const size_t tail = sizeof(kNoMemory) - 1;
+  return len >= tail && strcmp(msg + len - tail, kNoMemory) == 0;
 }
 
 }  // namespace
@@ -250,7 +234,7 @@ Sandbox::~Sandbox()
     lua_close(_lua);
     _lua = nullptr;
   }
-  _luaArena.reset();
+  _luaHeap.arena().reset();
 }
 
 void Sandbox::setTimezone(const char* ianaZone)
@@ -352,18 +336,25 @@ void Sandbox::initialize()
 {
   Serial.println("Initializing Resident::Sandbox");
 
-  if (_config.luaArenaRegions > 0 && luaArenaFits() && !_luaArena.ready()) {
-    Resident::SlabArena::Backend backend;
-    backend.alloc = luaRegionAlloc;
-    backend.free = luaSysFree;
-    _luaArena.begin(backend, _config.luaArenaRegions);
+  LuaHeap::Backing backing;
+  backing.alloc = luaSysAlloc;
+  backing.realloc = luaSysRealloc;
+  backing.free = luaSysFree;
+  _luaHeap.begin(backing);
+  _luaHeap.onPastLimit(appMemoryPassed, this);
+  if (_config.luaArenaRegions > 0 && luaArenaFits() && !_luaHeap.arena().ready()) {
+    SlabArena::Backend regions;
+    regions.alloc = luaRegionAlloc;
+    regions.free = luaSysFree;
+    _luaHeap.arena().begin(regions, _config.luaArenaRegions);
   }
-  _lua = lua_newstate(luaSlabAlloc, &_luaArena);
+  _lua = lua_newstate(LuaHeap::luaAlloc, &_luaHeap);
 
   if (!_lua) {
     Serial.println("Error: Failed to create Lua state");
     return;
   }
+  lua_atpanic(_lua, luaPanic);
 
   luaL_openlibs(_lua);
 
@@ -804,6 +795,9 @@ void Sandbox::setup()
   // Framework module (R16): the persistent slot wins over the built-in;
   // a bad slot blob is discarded and the built-in runs.
   setupFramework();
+
+  // Everything the sandbox itself keeps in the Lua heap is there now.
+  fixAppMemoryCeiling();
 
   // Load any persisted app source. It is not armed here — the identity screen
   // and its countdown appear only once the device is ready to show them: on
@@ -1684,10 +1678,8 @@ bool Sandbox::stopDeadlineTimer()
 
 void Sandbox::setRunningThread(lua_State* co)
 {
-  if (!_deadlineTimer) return;
   portENTER_CRITICAL(&_deadlineMux);
-  _runningThread = co;
-  if (_deadlineExpired) lua_sethook(co, executionDeadlineHook, LUA_MASKCOUNT, 1);
+  hookRunningThread(co);
   portEXIT_CRITICAL(&_deadlineMux);
 }
 
@@ -1804,11 +1796,11 @@ bool Sandbox::stopDeadlineTimer()
 
 void Sandbox::setRunningThread(lua_State* co)
 {
-  if (!_deadlineTimer) return;
   HostDeadlineTimer* t = static_cast<HostDeadlineTimer*>(_deadlineTimer);
-  std::lock_guard<std::mutex> lock(t->mu);
-  _runningThread = co;
-  if (_deadlineExpired) lua_sethook(co, executionDeadlineHook, LUA_MASKCOUNT, 1);
+  // With no deadline there is no worker, and nobody to lock out.
+  std::unique_lock<std::mutex> lock;
+  if (t) lock = std::unique_lock<std::mutex>(t->mu);
+  hookRunningThread(co);
 }
 
 bool Sandbox::clearStaleHook(lua_State* L)
@@ -1825,6 +1817,74 @@ bool Sandbox::clearStaleHook(lua_State* L)
 }
 
 #endif
+
+void Sandbox::hookRunningThread(lua_State* co)
+{
+  _runningThread = co;
+  if (_deadlineExpired) {
+    lua_sethook(co, executionDeadlineHook, LUA_MASKCOUNT, 1);
+  } else if (_memory != Memory::Fine) {
+    lua_sethook(co, memoryHook, LUA_MASKCOUNT, 1);
+  }
+}
+
+// ── The app's memory ─────────────────────────────────────────────────────
+//
+// SandboxConfig::appMemoryBytes limits what the Lua heap may hold while a
+// dispatch runs. The heap (ResidentLuaHeap.h) grants the block that goes past
+// the limit and gives notice; the hook that installs runs at the dispatch's
+// next instruction, where a collection can run and an error can be raised.
+// If the app holds too much with its garbage gone, the hook raises there and,
+// as the deadline's does, at every instruction until the dispatch returns: an
+// app cannot catch its way past it, and the abort counts against it.
+//
+// The limit is on only while a dispatch runs. What the sandbox builds between
+// dispatches (the next app's environment, its compiled source) is not the
+// running app's doing, and an error there would find no app to blame.
+
+void Sandbox::fixAppMemoryCeiling()
+{
+  if (!_lua || _config.appMemoryBytes == 0) return;
+  lua_gc(_lua, LUA_GCCOLLECT, 0);
+  lua_gc(_lua, LUA_GCCOLLECT, 0);           // finalizers, then their garbage
+  const size_t own = _luaHeap.held();
+  _appMemoryCeiling = own + _config.appMemoryBytes;
+  Serial.printf("Resident::Sandbox: an app may hold %u KB of Lua, beside the sandbox's %u KB\n",
+                (unsigned)(_config.appMemoryBytes / 1024), (unsigned)(own / 1024));
+}
+
+void Sandbox::appMemoryPassed(void* sandbox)
+{
+  Sandbox* self = static_cast<Sandbox*>(sandbox);
+  if (self->_memory == Memory::Fine) self->_memory = Memory::Passed;
+  self->setRunningThread(self->_runningThread);
+}
+
+void Sandbox::memoryHook(lua_State* L, lua_Debug* ar)
+{
+  Sandbox* self = sandboxFromState(L);
+  if (!self) {
+    lua_sethook(L, nullptr, 0, 0);
+    return;
+  }
+  if (self->_memory == Memory::Passed) {
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    self->_memory = self->_luaHeap.pastLimit() ? Memory::Out : Memory::Fine;
+    self->_luaHeap.settle();
+  }
+  if (self->_memory != Memory::Out) {
+    // It was garbage, or the hook is an earlier dispatch's, left on a
+    // coroutine. The deadline's own hook, if the timer has just put it here,
+    // stays.
+    self->clearStaleHook(L);
+    return;
+  }
+  // Where it ran out: luaL_error's own position is that of the function that
+  // called this one.
+  lua_getinfo(L, "Sl", ar);
+  luaL_error(L, "%s:%d: %s (limit %d KB)", ar->short_src, ar->currentline, kNoMemory,
+             (int)(self->_config.appMemoryBytes / 1024));
+}
 
 #if RESIDENT_TICK_DIAGS
 void Sandbox::setExecutionDeadlineMs(uint32_t ms)
@@ -1845,17 +1905,30 @@ void Sandbox::armExecutionGuard()
 
   _dispatchStartUs = dispatchClockUs();
 
+  _memory = Memory::Fine;
+  _runningThread = _lua;
+  if (_appMemoryCeiling) _luaHeap.setLimit(_appMemoryCeiling, _config.appMemoryBytes / 4);
+
   // No Lua hook here — the whole point. The timer installs one only if the
   // deadline passes with the dispatch still running.
   if (_deadlineTimer) startDeadlineTimer();
 }
 
-bool Sandbox::disarmExecutionGuard()
+Sandbox::Abort Sandbox::disarmExecutionGuard()
 {
-  if (_dispatchDepth == 0) return false;
-  if (--_dispatchDepth > 0) return false;
+  if (_dispatchDepth == 0) return Abort::None;
+  if (--_dispatchDepth > 0) return Abort::None;
 
-  const bool aborted = _deadlineTimer && stopDeadlineTimer();
+  Abort aborted = Abort::None;
+  if (_deadlineTimer && stopDeadlineTimer()) aborted = Abort::Deadline;
+
+  if (_appMemoryCeiling) _luaHeap.clearLimit();
+  if (_memory != Memory::Fine) {
+    if (_memory == Memory::Out) aborted = Abort::Memory;
+    _memory = Memory::Fine;
+    // Its hook, which with no deadline nothing has taken off yet.
+    if (_lua) lua_sethook(_lua, nullptr, 0, 0);
+  }
 
   if (_config.executionSoftDeadlineMs != 0) {
     const uint32_t elapsedUs = dispatchClockUs() - _dispatchStartUs;
@@ -1864,7 +1937,7 @@ bool Sandbox::disarmExecutionGuard()
     }
   }
 
-  if (aborted) noteHardAbort();
+  if (aborted != Abort::None) noteHardAbort(aborted);
   return aborted;
 }
 
@@ -1873,15 +1946,22 @@ void Sandbox::enterDispatch()
   armExecutionGuard();
 }
 
-// The extension's own protected calls caught the deadline's error, so this is
+// The extension's own protected calls caught the abort's error, so this is
 // the only place it is seen: report it here, once per scope, however many
 // callbacks it stopped.
 void Sandbox::exitDispatch(const char* source)
 {
-  if (!disarmExecutionGuard()) return;
+  const Abort aborted = disarmExecutionGuard();
+  if (aborted == Abort::None) return;
+  if (!source) source = "extension";
   char msg[96];
-  snprintf(msg, sizeof(msg), "%s: execution deadline exceeded (%d ms)",
-           source ? source : "extension", (int)_config.executionDeadlineMs);
+  if (aborted == Abort::Memory) {
+    snprintf(msg, sizeof(msg), "%s: %s (limit %d KB)", source, kNoMemory,
+             (int)(_config.appMemoryBytes / 1024));
+  } else {
+    snprintf(msg, sizeof(msg), "%s: execution deadline exceeded (%d ms)", source,
+             (int)_config.executionDeadlineMs);
+  }
   Serial.printf("Resident::Sandbox: %s\n", msg);
   const unsigned long now = millis();
   if (_runtimeErrorCount < RUNTIME_ERROR_MAX_BURST ||
@@ -1892,9 +1972,10 @@ void Sandbox::exitDispatch(const char* source)
   }
 }
 
-void Sandbox::noteHardAbort()
+void Sandbox::noteHardAbort(Abort why)
 {
   const unsigned long now = millis();
+  _hardAbortMemoryBits = (uint8_t)(_hardAbortMemoryBits << 1 | (why == Abort::Memory));
   // The last HARD_ABORT_LIMIT aborts, oldest first. The count saturates at
   // the limit, so it never wraps.
   if (_hardAbortCount < HARD_ABORT_LIMIT) {
@@ -1912,9 +1993,13 @@ void Sandbox::noteHardAbort()
 
   _hardAbortCount = 0;
   suspendApp();
-  char detail[64];
-  snprintf(detail, sizeof(detail), "%u hard aborts in %lu s; app suspended",
-           (unsigned)HARD_ABORT_LIMIT, HARD_ABORT_WINDOW_MS / 1000UL);
+  unsigned memory = 0;                      // how many were for want of it
+  for (uint8_t i = 0; i < HARD_ABORT_LIMIT; i++) memory += _hardAbortMemoryBits >> i & 1;
+  char kind[32] = "";
+  if (memory) snprintf(kind, sizeof(kind), " (%u out of memory)", memory);
+  char detail[96];
+  snprintf(detail, sizeof(detail), "%u hard aborts in %lu s%s; app suspended",
+           (unsigned)HARD_ABORT_LIMIT, HARD_ABORT_WINDOW_MS / 1000UL, kind);
   writeWarn(detail);
   emitTelemetry("app_throttled", detail);
 }
@@ -1979,8 +2064,8 @@ static int xpcallFinish(lua_State* L, int status, lua_KContext extra)
 }
 
 // xpcall: the stdlib's, with a Lua message handler wrapped so it is not
-// called once the deadline has passed. A C handler (debug.traceback) runs no
-// Lua and is passed through untouched.
+// called once the dispatch has been aborted. A C handler (debug.traceback)
+// runs no Lua and is passed through untouched.
 int Sandbox::luaGuardedXpcall(lua_State* L)
 {
   const int n = lua_gettop(L);
@@ -2002,7 +2087,9 @@ int Sandbox::luaGuardedXpcall(lua_State* L)
 int Sandbox::luaGuardedMessageHandler(lua_State* L)
 {
   Sandbox* self = static_cast<Sandbox*>(lua_touserdata(L, lua_upvalueindex(2)));
-  if (self && self->_deadlineExpired) return 1;   // the error, unhandled
+  if (self && (self->_deadlineExpired || self->_memory == Memory::Out)) {
+    return 1;                                // the error, unhandled
+  }
   lua_pushvalue(L, lua_upvalueindex(1));
   lua_insert(L, 1);
   lua_call(L, lua_gettop(L) - 1, 1);
@@ -2057,6 +2144,48 @@ void Sandbox::reportSlowDispatch(uint32_t elapsedUs)
   emitTelemetry("slow_dispatch", detail);
 }
 
+// ── Protected calls ──────────────────────────────────────────────────────
+
+template <class Build>
+int Sandbox::protectedBuild(Build&& build)
+{
+  using B = std::remove_reference_t<Build>;
+  // Neither push allocates: a C function and a pointer are plain values.
+  lua_pushcfunction(_lua, [](lua_State* L) -> int {
+    return (*static_cast<B*>(lua_touserdata(L, 1)))(L);
+  });
+  lua_pushlightuserdata(_lua, (void*)&build);
+  return lua_pcall(_lua, 1, LUA_MULTRET, 0);
+}
+
+// Two protected calls, not one round both: the callback runs no deeper in C
+// than it would without the first, and a board with a small stack allows few
+// levels (LUAI_MAXCCALLS).
+template <class Build>
+int Sandbox::dispatch(int nresults, Build&& build)
+{
+  const int base = lua_gettop(_lua);
+  armExecutionGuard();
+  int status = protectedBuild(build);
+  if (status == LUA_OK) {
+    status = lua_pcall(_lua, lua_gettop(_lua) - base - 1, nresults, 0);
+  }
+  return endDispatch(status);
+}
+
+int Sandbox::dispatchCall(int nargs, int nresults)
+{
+  armExecutionGuard();
+  return endDispatch(lua_pcall(_lua, nargs, nresults, 0));
+}
+
+int Sandbox::endDispatch(int status)
+{
+  if (isMemoryError(_lua, status)) _memory = Memory::Out;
+  disarmExecutionGuard();
+  return status;
+}
+
 // ── Framework module hosting (R16) ───────────────────────────────────────
 //
 // A framework module is privileged Lua the sandbox hosts OUTSIDE the app:
@@ -2095,9 +2224,11 @@ bool Sandbox::loadFramework(const char* code, const char* name, int version,
   }
   lua_pushvalue(_lua, -2);                   // env
   lua_setupvalue(_lua, -2, 1);               // chunk _ENV = env
-  armExecutionGuard();
-  int r = lua_pcall(_lua, 0, 0, 0);
-  disarmExecutionGuard();
+  // What the framework holds is not the app's.
+  const size_t ceiling = _appMemoryCeiling;
+  _appMemoryCeiling = 0;
+  int r = dispatchCall(0, 0);
+  _appMemoryCeiling = ceiling;
   if (r != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: framework execution failed: %s\n", errMsg);
@@ -2235,11 +2366,12 @@ void Sandbox::handleFrameworkMessage(JsonDocument& doc)
 bool Sandbox::callFrameworkHook(int ref, const char* what, bool passAppEnv)
 {
   if (!_lua || ref == LUA_NOREF) return true;
-  lua_rawgeti(_lua, LUA_REGISTRYINDEX, ref);
-  if (passAppEnv) pushAppEnv(_lua);
-  armExecutionGuard();
-  int r = lua_pcall(_lua, passAppEnv ? 1 : 0, 0, 0);
-  disarmExecutionGuard();
+  int r = dispatch(0, [&](lua_State* L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    if (!passAppEnv) return 1;
+    pushAppEnv(L);
+    return 2;
+  });
   if (r != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: %s error: %s\n", what, errMsg);
@@ -2253,12 +2385,12 @@ bool Sandbox::callFrameworkHook(int ref, const char* what, bool passAppEnv)
 void Sandbox::callFrameworkTick(unsigned long dt_ms)
 {
   if (!_lua || !frameworkActive() || _fwTickRef == LUA_NOREF) return;
-  lua_rawgeti(_lua, LUA_REGISTRYINDEX, _fwTickRef);
-  pushCtxTable();
-  lua_pushinteger(_lua, dt_ms);
-  armExecutionGuard();
-  int r = lua_pcall(_lua, 2, 0, 0);
-  disarmExecutionGuard();
+  int r = dispatch(0, [&](lua_State* L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, _fwTickRef);
+    pushCtxTable();
+    lua_pushinteger(L, dt_ms);
+    return 3;
+  });
   if (r != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: framework_tick error: %s\n", errMsg);
@@ -3187,9 +3319,8 @@ bool Sandbox::loadChunk(const char* code)
   }
   pushAppEnv(_lua);                         // the running app's environment
   lua_setupvalue(_lua, -2, 1);              // chunk _ENV = env
-  armExecutionGuard();
-  int chunkResult = lua_pcall(_lua, 0, 0, 0);
-  disarmExecutionGuard();
+  int chunkResult = dispatchCall(0, 0);
+  if (chunkResult == 0) chunkResult = refreshLifecycleRefs();
   if (chunkResult != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: chunk execution failed: %s\n", errMsg);
@@ -3198,12 +3329,18 @@ bool Sandbox::loadChunk(const char* code)
     return false;
   }
 
-  refreshLifecycleRef("init", _initFuncRef);
-  refreshLifecycleRef("on_tick", _onTickFuncRef);
-  refreshLifecycleRef("on_event", _onEventFuncRef);
-
   emitTelemetry("chunk_applied");
   return true;
+}
+
+int Sandbox::refreshLifecycleRefs()
+{
+  return protectedBuild([this](lua_State*) {
+    refreshLifecycleRef("init", _initFuncRef);
+    refreshLifecycleRef("on_tick", _onTickFuncRef);
+    refreshLifecycleRef("on_event", _onEventFuncRef);
+    return 0;
+  });
 }
 
 void Sandbox::refreshLifecycleRef(const char* global, int& ref)
@@ -3211,6 +3348,7 @@ void Sandbox::refreshLifecycleRef(const char* global, int& ref)
   getAppGlobal(_lua, global);
   if (!lua_isfunction(_lua, -1)) { lua_pop(_lua, 1); return; }
   if (ref != LUA_NOREF) luaL_unref(_lua, LUA_REGISTRYINDEX, ref);
+  ref = LUA_NOREF;                          // the next line can raise
   ref = luaL_ref(_lua, LUA_REGISTRYINDEX);  // pops the function
 }
 
@@ -3662,19 +3800,31 @@ bool Sandbox::compileApp(const char* code)
   // the pristine globals, so nothing from the previous app survives — not
   // a global it defined, nor a library function it replaced. With
   // freshAppEnvironment off, the previous app's environment carries over.
-  if (_config.freshAppEnvironment || !hasAppEnv()) buildAppEnv();
-
-  // A fresh, unloaded datetime for every app: one that never touches it pays
-  // nothing, and nothing the last app did to it survives. And the `time`
-  // deprecation notices are owed again.
-  installDatetime(/*intoAppEnv=*/true);
   _timeDeprecationsWarned = 0;
+  const int built = protectedBuild([this](lua_State*) {
+    if (_config.freshAppEnvironment || !hasAppEnv()) buildAppEnv();
 
-  // Clear old global functions (only left over when freshAppEnvironment is
-  // off: a fresh environment has none)
-  for (const char* name : {"init", "on_tick", "on_event"}) {
-    lua_pushnil(_lua);
-    setAppGlobal(_lua, name);
+    // A fresh, unloaded datetime for every app: one that never touches it
+    // pays nothing, and nothing the last app did to it survives. And the
+    // `time` deprecation notices are owed again.
+    installDatetime(/*intoAppEnv=*/true);
+
+    // Clear old global functions (only left over when freshAppEnvironment is
+    // off: a fresh environment has none)
+    for (const char* name : {"init", "on_tick", "on_event"}) {
+      lua_pushnil(_lua);
+      setAppGlobal(_lua, name);
+    }
+    return 0;
+  });
+  if (built != 0) {
+    // No memory for it. The last app's environment is gone; the next load
+    // builds one again.
+    const char* errMsg = lua_tostring(_lua, -1);
+    Serial.printf("Resident::Sandbox: no app environment: %s\n", errMsg);
+    emitTelemetry("compile_error", errMsg);
+    lua_pop(_lua, 1);
+    return false;
   }
 
   // Framework install (R16): the framework (re)writes its app-facing API
@@ -3689,9 +3839,7 @@ bool Sandbox::compileApp(const char* code)
   if (loadResult == 0) {
     pushAppEnv(_lua);
     lua_setupvalue(_lua, -2, 1);            // chunk _ENV = env
-    armExecutionGuard();
-    int execResult = lua_pcall(_lua, 0, 0, 0);
-    disarmExecutionGuard();
+    int execResult = dispatchCall(0, 0);
     if (execResult != 0) {
       const char* errMsg = lua_tostring(_lua, -1);
       Serial.printf("Resident::Sandbox: execution failed: %s\n", errMsg);
@@ -3708,9 +3856,13 @@ bool Sandbox::compileApp(const char* code)
 
   // The callbacks, read raw from the app's environment (an app may give it
   // a metatable; none of its code runs here, outside the guard)
-  refreshLifecycleRef("init", _initFuncRef);
-  refreshLifecycleRef("on_tick", _onTickFuncRef);
-  refreshLifecycleRef("on_event", _onEventFuncRef);
+  if (refreshLifecycleRefs() != 0) {
+    const char* errMsg = lua_tostring(_lua, -1);
+    Serial.printf("Resident::Sandbox: callbacks not taken: %s\n", errMsg);
+    emitTelemetry("compile_error", errMsg);
+    lua_pop(_lua, 1);
+    return false;
+  }
 
   if (_initFuncRef == LUA_NOREF && _onTickFuncRef == LUA_NOREF &&
       _onEventFuncRef == LUA_NOREF && !frameworkActive()) {
@@ -3743,18 +3895,11 @@ bool Sandbox::callInit()
 {
   if (!_lua || _initFuncRef == LUA_NOREF) return true;
 
-  lua_rawgeti(_lua, LUA_REGISTRYINDEX, _initFuncRef);
-
-  // Push ctx table
-  unsigned long initT = millis() - _triggerResetTime;
-  lua_newtable(_lua);
-  lua_pushinteger(_lua, initT);
-  lua_setfield(_lua, -2, "time_ms");
-  pushCtxGenerationId();
-
-  armExecutionGuard();
-  int result = lua_pcall(_lua, 1, 0, 0);
-  disarmExecutionGuard();
+  int result = dispatch(0, [this](lua_State* L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, _initFuncRef);
+    pushCtxTable();
+    return 2;
+  });
   if (result != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: init() error: %s\n", errMsg);
@@ -3769,20 +3914,12 @@ void Sandbox::callOnTick(unsigned long dt_ms)
 {
   if (!_lua || _onTickFuncRef == LUA_NOREF) return;
 
-  lua_rawgeti(_lua, LUA_REGISTRYINDEX, _onTickFuncRef);
-
-  // Push ctx table
-  unsigned long t = millis() - _triggerResetTime;
-  lua_newtable(_lua);
-  lua_pushinteger(_lua, t);
-  lua_setfield(_lua, -2, "time_ms");
-  pushCtxGenerationId();
-
-  lua_pushinteger(_lua, dt_ms);
-
-  armExecutionGuard();
-  int result = lua_pcall(_lua, 2, 0, 0);
-  disarmExecutionGuard();
+  int result = dispatch(0, [&](lua_State* L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, _onTickFuncRef);
+    pushCtxTable();
+    lua_pushinteger(L, dt_ms);
+    return 3;
+  });
   if (result != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: on_tick() error: %s\n", errMsg);
@@ -3820,18 +3957,28 @@ void Sandbox::processNextEvent()
   Event& e = _events[_eventTail];
   _eventTail = (_eventTail + 1) % SANDBOX_MAX_EVENTS;
 
+  // Parsed out here, not where the table is built: an error there leaves by
+  // longjmp, past the document's destructor. Drop-don't-truncate:
+  // unparseable data is never delivered garbled, the whole event is dropped.
+  JsonDocument dataDoc;
+  // const char* input → ArduinoJson copy mode (not zero-copy destructive).
+  if (deserializeJson(dataDoc, (const char*)e.data) ||
+      !dataDoc.is<JsonObjectConst>()) {
+    Serial.printf("Resident::Sandbox: unparseable data for event '%s'; event dropped\n",
+                  e.name);
+    return;
+  }
+  const JsonObjectConst data = dataDoc.as<JsonObjectConst>();
+
   // The framework sees every event FIRST and may consume it (return true):
   // reply/patch-style control traffic never reaches the app raw.
   if (fwWants) {
-    lua_rawgeti(_lua, LUA_REGISTRYINDEX, _fwEventRef);
-    pushCtxTable();
-    if (!pushEventTable(e)) {
-      lua_pop(_lua, 2);   // hook fn + ctx
-      return;
-    }
-    armExecutionGuard();
-    int r = lua_pcall(_lua, 2, 1, 0);
-    disarmExecutionGuard();
+    int r = dispatch(1, [&](lua_State* L) {
+      lua_rawgeti(L, LUA_REGISTRYINDEX, _fwEventRef);
+      pushCtxTable();
+      pushEventTable(e, data);
+      return 3;
+    });
     if (r != 0) {
       const char* errMsg = lua_tostring(_lua, -1);
       Serial.printf("Resident::Sandbox: framework_event error: %s\n", errMsg);
@@ -3846,16 +3993,12 @@ void Sandbox::processNextEvent()
 
   if (!appWants) return;
 
-  lua_rawgeti(_lua, LUA_REGISTRYINDEX, _onEventFuncRef);
-  pushCtxTable();
-  if (!pushEventTable(e)) {
-    lua_pop(_lua, 2);     // handler + ctx
-    return;
-  }
-
-  armExecutionGuard();
-  int callResult = lua_pcall(_lua, 2, 0, 0);
-  disarmExecutionGuard();
+  int callResult = dispatch(0, [&](lua_State* L) {
+    lua_rawgeti(L, LUA_REGISTRYINDEX, _onEventFuncRef);
+    pushCtxTable();
+    pushEventTable(e, data);
+    return 3;
+  });
   if (callResult != 0) {
     const char* errMsg = lua_tostring(_lua, -1);
     Serial.printf("Resident::Sandbox: on_event() error: %s\n", errMsg);
@@ -3865,9 +4008,8 @@ void Sandbox::processNextEvent()
 }
 
 // Push the event table for `e`: envelope fields, the parsed data payload,
-// and (driver events only) the deprecated flattened shadow. Pushes exactly
-// one value on success; nothing when the payload is unparseable.
-bool Sandbox::pushEventTable(const Event& e)
+// and (driver events only) the deprecated flattened shadow.
+void Sandbox::pushEventTable(const Event& e, JsonObjectConst data)
 {
   lua_newtable(_lua);
   lua_pushstring(_lua, e.name);
@@ -3899,49 +4041,33 @@ bool Sandbox::pushEventTable(const Event& e)
   // to paper over, and the source of the shipped dropped-touch-coordinates
   // bug.) Real JSON parsing (ArduinoJson) + the pushJson* mirror of the
   // outgoing serializer — strings arrive unescaped, booleans as booleans,
-  // nested objects/arrays as tables to LUA_JSON_MAX_DEPTH. Drop-don't-
-  // truncate: unparseable data is never delivered garbled — the whole event
-  // is dropped.
-  {
-    JsonDocument dataDoc;
-    // const char* input → ArduinoJson copy mode (not zero-copy destructive).
-    if (deserializeJson(dataDoc, (const char*)e.data) ||
-        !dataDoc.is<JsonObjectConst>()) {
-      Serial.printf("Resident::Sandbox: unparseable data for event '%s'; event dropped\n",
-                    e.name);
-      lua_pop(_lua, 1);  // the half-built event table
-      return false;
-    }
-    pushJsonObjectToLua(_lua, dataDoc.as<JsonObjectConst>(), /*depth=*/1);
-    lua_setfield(_lua, -2, "data");
+  // nested objects/arrays as tables to LUA_JSON_MAX_DEPTH.
+  pushJsonObjectToLua(_lua, data, /*depth=*/1);
+  lua_setfield(_lua, -2, "data");
 
-    // DEPRECATED compatibility shadow: driver events historically flattened
-    // their fields onto the event table (event.index), and apps in the field
-    // — including NVS-persisted ones — still read that shape. Mirror the
-    // top-level scalars there too, envelope keys excepted, so a firmware
-    // bump breaks nothing. New code reads event.data; the shadow goes with
-    // the next major.
-    if (e.type == Event::DRIVER) {
-      for (JsonPairConst kv : dataDoc.as<JsonObjectConst>()) {
-        const char* key = kv.key().c_str();
-        if (strcmp(key, "name") == 0 || strcmp(key, "from") == 0 ||
-            strcmp(key, "ts_ms") == 0 || strcmp(key, "channel") == 0 ||
-            strcmp(key, "src") == 0 || strcmp(key, "seq") == 0 ||
-            strcmp(key, "data") == 0) {
-          continue;   // the envelope always wins
-        }
-        JsonVariantConst v = kv.value();
-        if (v.is<bool>())                lua_pushboolean(_lua, v.as<bool>());
-        else if (v.is<const char*>())    lua_pushstring(_lua, v.as<const char*>());
-        else if (v.is<int64_t>())        lua_pushinteger(_lua, (lua_Integer)v.as<int64_t>());
-        else if (v.is<double>())         lua_pushnumber(_lua, v.as<double>());
-        else continue;                   // scalars only, like the old shape
-        lua_setfield(_lua, -2, key);
-      }
+  // DEPRECATED compatibility shadow: driver events historically flattened
+  // their fields onto the event table (event.index), and apps in the field
+  // — including NVS-persisted ones — still read that shape. Mirror the
+  // top-level scalars there too, envelope keys excepted, so a firmware
+  // bump breaks nothing. New code reads event.data; the shadow goes with
+  // the next major.
+  if (e.type != Event::DRIVER) return;
+  for (JsonPairConst kv : data) {
+    const char* key = kv.key().c_str();
+    if (strcmp(key, "name") == 0 || strcmp(key, "from") == 0 ||
+        strcmp(key, "ts_ms") == 0 || strcmp(key, "channel") == 0 ||
+        strcmp(key, "src") == 0 || strcmp(key, "seq") == 0 ||
+        strcmp(key, "data") == 0) {
+      continue;   // the envelope always wins
     }
+    JsonVariantConst v = kv.value();
+    if (v.is<bool>())                lua_pushboolean(_lua, v.as<bool>());
+    else if (v.is<const char*>())    lua_pushstring(_lua, v.as<const char*>());
+    else if (v.is<int64_t>())        lua_pushinteger(_lua, (lua_Integer)v.as<int64_t>());
+    else if (v.is<double>())         lua_pushnumber(_lua, v.as<double>());
+    else continue;                   // scalars only, like the old shape
+    lua_setfield(_lua, -2, key);
   }
-
-  return true;
 }
 
 void Sandbox::pushAppEvent(const char* name, const char* dataJson, const char* from, uint32_t ts_ms,

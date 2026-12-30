@@ -48,6 +48,7 @@ void build() {
   cfg.deviceType = "native-test";
   cfg.persistApps = false;
   cfg.executionDeadlineMs = kDeadlineMs;
+  cfg.appMemoryBytes = 256 * 1024;
   cfg.extensions = {&lvglModule};
   sandbox = new Resident::Sandbox(cfg);
   sandbox->setTelemetryCallback([](const char* json) {
@@ -161,6 +162,37 @@ void test_next_pump_after_a_trip_runs_normally(void) {
   TEST_ASSERT_EQUAL_INT(0, telemetryCount("runtime_error"));
 }
 
+// A callback that keeps more and more is stopped at the app's memory limit,
+// long before the deadline, and the third such pump suspends the app. The
+// next app has the memory again.
+void test_a_callback_that_fills_the_memory_is_stopped(void) {
+  loadApp(
+      "local h = lvgl.bind('main')\n"
+      "p = {}\n"
+      "lvgl.Timer { period = 100, cb = function()\n"
+      "  while true do pcall(function() p[#p + 1] = { #p } end) end\n"
+      "end }\n"
+      "function on_tick() end\n");
+  TEST_ASSERT_EQUAL_INT(0, telemetryCount("compile_error"));
+  timedPump();
+  TEST_ASSERT_EQUAL_INT(1, telemetryCount("lvgl: not enough memory (limit 256 KB)"));
+  TEST_ASSERT_LESS_THAN_UINT(sandbox->appMemoryCeiling() + 64 * 1024, sandbox->appMemoryCharged());
+  timedPump();
+  timedPump();
+  TEST_ASSERT_TRUE(sandbox->isAppSuspended());
+  TEST_ASSERT_EQUAL_INT(0, telemetryCount("deadline"));
+
+  telemetry.clear();
+  loadApp(
+      "local h = lvgl.bind('main')\n"
+      "n = 0\n"
+      "lvgl.Timer { period = 100, cb = function() n = n + 1 end }\n"
+      "function on_tick() end\n");
+  timedPump();
+  TEST_ASSERT_EQUAL_INT(1, globalInt("n"));
+  TEST_ASSERT_EQUAL_INT(0, telemetryCount("runtime_error"));
+}
+
 // A pump with no Lua in it costs nothing and reports nothing.
 void test_well_behaved_pump_reports_nothing(void) {
   loadApp(
@@ -179,6 +211,7 @@ int main(int, char**) {
   RUN_TEST(test_runaway_in_a_pcall_wrapped_callback_is_stopped);
   RUN_TEST(test_two_runaways_in_one_pump_are_both_stopped);
   RUN_TEST(test_next_pump_after_a_trip_runs_normally);
+  RUN_TEST(test_a_callback_that_fills_the_memory_is_stopped);
   RUN_TEST(test_well_behaved_pump_reports_nothing);
   return UNITY_END();
 }
