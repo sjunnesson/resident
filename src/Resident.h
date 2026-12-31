@@ -3,10 +3,12 @@
 #define RESIDENT_H
 
 #include "ResidentSandbox.h"
+#include "ResidentAppEnv.h"
 #include "ResidentSandboxConfig.h"
 #include "ResidentDriver.h"
 #include "ResidentDisplayDriver.h"
 #include "ResidentExtension.h"
+#include "ResidentGuardedDispatch.h"
 #include "ResidentExtensions.h"
 #include "ResidentLuaModule.h"
 #include "ResidentRenderTargets.h"

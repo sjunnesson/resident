@@ -395,6 +395,33 @@ void test_restoring_the_saved_app_neither_resets_nor_lifts_it(void) {
   TEST_ASSERT_TRUE(sandbox->isAppQuarantined());
 }
 
+// Nor does a refused load give the running app's `store` to the refused one:
+// a device with one slot for all would clear it.
+void test_a_refused_load_leaves_the_running_apps_store(void) {
+  Opts o; o.withDisplay = false;
+  boot(ResetKind::PowerOn, o);
+  sandbox->loadApp(OTHER_APP);     // the saved app
+  for (int i = 0; i < 3; i++) {
+    sandbox->loadApp(APP);
+    store->value = String(OTHER_APP);
+    boot(ResetKind::Abnormal, o);
+    sandbox->loop();
+  }
+  TEST_ASSERT_TRUE(sandbox->isAppRunning());
+  TEST_ASSERT_TRUE(sandbox->loadChunk("store.set('count', 7)"));
+
+  JsonDocument doc;
+  doc["channel"] = "system";
+  doc["type"] = "app";
+  doc["code"] = APP;
+  doc["storeNs"] = "crasher";
+  sandbox->injectMessage("test", "app", doc);
+  TEST_ASSERT_TRUE(sandbox->isAppRunning());
+  TEST_ASSERT_EQUAL_STRING("app", sandbox->storeNamespace().c_str());
+  TEST_ASSERT_TRUE(sandbox->loadChunk("kept = store.get('count')"));
+  TEST_ASSERT_EQUAL_INT(7, sandbox->luaGlobalIntForTest("kept"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_two_crashes_do_not_quarantine);
@@ -416,6 +443,7 @@ int main(int, char**) {
   RUN_TEST(test_different_push_from_the_paused_screen);
   RUN_TEST(test_headless_quarantined_app_is_not_restored);
   RUN_TEST(test_restoring_the_saved_app_neither_resets_nor_lifts_it);
+  RUN_TEST(test_a_refused_load_leaves_the_running_apps_store);
   UNITY_END();
   return 0;
 }

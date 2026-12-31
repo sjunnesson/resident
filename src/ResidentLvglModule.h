@@ -60,6 +60,7 @@
 #include <Arduino.h>
 #include <cstring>
 #include "ResidentExtension.h"
+#include "ResidentGuardedDispatch.h"
 #include "ResidentLuaModule.h"
 #include "ResidentRenderTargets.h"
 #include "ResidentDisplayDriver.h"
@@ -199,9 +200,11 @@ public:
   // table and the base metatable do not exist), so it must be idempotent —
   // luavgl_obj_newmetatable returns an existing metatable, and setting a
   // table field again costs nothing. Every bind rather than once per state
-  // because the sandbox clears every global made after boot when the next
-  // app loads, so a global an installer sets (a helper module) has to be
-  // put back for each app. Up to MAX_WIDGETS; set before the sandbox runs.
+  // because each app gets a fresh environment, so a global an installer
+  // sets (a helper module) has to be put back for each app — with
+  // Resident::setAppGlobal (ResidentAppEnv.h), not lua_setglobal, which
+  // writes the pristine globals no app reads. Up to MAX_WIDGETS; set before
+  // the sandbox runs.
   // An installer leaves the Lua stack as it found it.
   static constexpr int MAX_WIDGETS = 8;
   using WidgetInstaller = void (*)(lua_State* L);
@@ -221,20 +224,35 @@ public:
   // Pump LVGL. Animations advance at up to 200 Hz, decoupled from the
   // sandbox's 10 Hz on_tick; the period gate keeps a multi-kHz idle loop
   // from grinding LVGL's timer list continuously.
+  //
+  // The pump is app code: every luavgl callback (event, timer, anim, indev)
+  // and every widget's per-frame Lua runs inside lv_timer_handler. So the
+  // whole pump is one guarded dispatch, under the sandbox's execution
+  // deadline like a tick. One guard for the pump, not one per callback: N
+  // runaway callbacks then cost one deadline, not N. It is safe because
+  // luavgl reaches Lua only through lua_pcall, so the deadline's error ends
+  // inside the callback and LVGL sees an ordinary return; nothing longjmps
+  // out of lv_timer_handler. The period check comes first, so a loop pass
+  // that does not pump pays nothing for the guard.
   void update() override {
     if (_displays == 0) return;
     for (int i = 0; i < _count; i++) {
       if (_slots[i].disp && _slots[i].system) gateSystemLayer(_slots[i]);
     }
+    if (lv_tick_elaps(_lastPumpMs) < PUMP_PERIOD_MS) return;
+    _lastPumpMs = lv_tick_get();
+    GuardedDispatch dispatch(_guard, "lvgl");
 #if RESIDENT_TICK_DIAGS
     const uint32_t t0 = micros();
     const uint32_t flushUs0 = diag().flushUs, frames0 = diag().frames;
-    lv_timer_handler_run_in_period(5);
+    lv_timer_handler();
     noteFrame(micros() - t0, flushUs0, frames0);
 #else
-    lv_timer_handler_run_in_period(5);
+    lv_timer_handler();
 #endif
   }
+
+  void setDispatchGuard(DispatchGuard* guard) override { _guard = guard; }
 
   // The app stopped, was suspended, or resumed. A suspension is the overlay
   // arbiter taking a surface this app draws on (a dual-role surface: one that
@@ -391,6 +409,9 @@ private:
   bool _suspended = false;
   bool _luaGuarded = false;
   lua_State* _lua = nullptr;   // the sandbox's one Lua state (registerModule)
+  DispatchGuard* _guard = nullptr;   // the sandbox's (setDispatchGuard)
+  static constexpr uint32_t PUMP_PERIOD_MS = 5;
+  uint32_t _lastPumpMs = 0;          // lv_tick_get() at the last pump
   FontResolver _fontResolver = nullptr;
   WidgetInstaller _widgets[MAX_WIDGETS] = {};
   int _widgetCount = 0;

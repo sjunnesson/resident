@@ -18,7 +18,8 @@
 #include "ResidentOverlay.h"
 #include "ResidentEvents.h"
 #include "ResidentStoreModule.h"
-#include "ResidentSlabAlloc.h"
+#include "ResidentLuaHeap.h"
+#include "ResidentGuardedDispatch.h"
 
 // Maximum size (bytes, including the NUL terminator) of a serialized event
 // `data` JSON payload — used by the outgoing events.send serializer, the
@@ -58,7 +59,9 @@
 
 namespace Resident {
 
-class Sandbox {
+// Privately a DispatchGuard: every extension is handed the sandbox as one
+// (Extension::setDispatchGuard), and nothing else can reach it as one.
+class Sandbox : private DispatchGuard {
 public:
     Sandbox();
     explicit Sandbox(const SandboxConfig& config);
@@ -102,8 +105,13 @@ public:
     void setup();
     // loop() already exists for the standalone tick — extended to drive Courier.
 
-    // Load an app from Lua source code
-    void loadApp(const char* luaCode);
+    // Load an app from Lua source code. `storeNs` says which app it is, for its
+    // `store` (what `storeNs` is in a load message: ≤32 chars, "" = "app");
+    // without it the app gets the set that is loaded.
+    void loadApp(const char* luaCode, const char* storeNs = nullptr);
+
+    // Whose `store` is loaded: the `storeNs` of the last load that had one.
+    const String& storeNamespace() const { return _storeModule.storeNamespace(); }
 
     // Run a Lua chunk in the RUNNING app's lua_State: an in-place patch, where
     // loadApp is a restart. The app's globals, timers and event flow survive
@@ -392,17 +400,29 @@ public:
     // Test hooks — only used by native tests. Exposed here because the mock
     // Timezone carries its configuration per-instance.
     Timezone& timezoneForTest() { return _tz; }
+    // A global of the running app (from its environment), or before the
+    // first load the pristine one.
     bool luaGlobalBoolForTest(const char* name);
     int luaGlobalIntForTest(const char* name);
     void callOnTickForTest(unsigned long dt_ms) { callOnTick(dt_ms); }
 
     // The Lua heap's small-object arena: what it holds and has served.
-    const SlabArena::Stats& luaArenaStats() const { return _luaArena.stats(); }
+    const SlabArena::Stats& luaArenaStats() const { return _luaHeap.arena().stats(); }
+
+    // The app's memory limit (SandboxConfig::appMemoryBytes) as a count of
+    // the bytes the whole Lua heap holds: fixed in setup(), 0 = no limit.
+    // appMemoryCharged() is that count now, garbage included.
+    size_t appMemoryCeiling() const { return _appMemoryCeiling; }
+    size_t appMemoryCharged() const { return _luaHeap.held(); }
+
+    // Test hook: the Lua state, so that a test can put an allocator that
+    // refuses in front of the heap.
+    struct lua_State* luaStateForTest() { return _lua; }
 
 private:
     struct lua_State* _lua = nullptr;
     // Outlives the state: lua_close frees into it.
-    SlabArena _luaArena;
+    LuaHeap _luaHeap;
 
     // Unified execution state — the sandbox's single source of truth for what
     // the Lua VM is doing. Ready: no app loaded; the status display rests on
@@ -512,13 +532,47 @@ private:
     // Active capture bracket (startCapture/endCapture).
     uint16_t _captureStream = 0;
 
-    // Fresh app environment (R5): baseline snapshot + per-load reset.
+    // The app's environment (R5, ResidentAppEnv.h): the baseline names,
+    // the locked shared metatables, and a fresh _ENV built at each load.
+    static constexpr const char* kBaselineGlobalsKey = "resident.baseline_globals";
     void snapshotBaselineGlobals();
-    void resetAppGlobals();
+    void lockSharedMetatables();
+    void buildAppEnv();
+    bool hasAppEnv();
+    void pushGlobalForTest(const char* name);
+
+    // ── Protected calls: nothing Lua raises may get past the sandbox ──
+    //
+    // Building a callback's arguments allocates, so it can fail as the
+    // callback can. Outside a protected call Lua ends such a failure with
+    // abort(), and with it the board: so the building is protected too.
+
+    // Calls build(L) under lua_pcall. It pushes a function and its arguments
+    // and returns how many values that is; they are left on the stack. An
+    // error leaves it by longjmp, so it holds no C++ object that has a
+    // destructor. Returns lua_pcall's status, with the error on the stack.
+    template <class Build> int protectedBuild(Build&& build);
+    // One dispatch: what build pushes, called under the execution guard.
+    // Returns the call's status, with its results or the error on the stack.
+    template <class Build> int dispatch(int nresults, Build&& build);
+    // The same for a function and arguments that are on the stack already.
+    int dispatchCall(int nargs, int nresults);
+    // The end of both: disarms the guard, and counts a dispatch that failed
+    // for want of memory against the app.
+    int endDispatch(int status);
 
     // ── Execution guard (R8): per-dispatch wall-clock deadline ──
+    // Why a dispatch's Lua was aborted.
+    enum class Abort : uint8_t { None, Deadline, Memory };
     void armExecutionGuard();
-    void disarmExecutionGuard();
+    // Says why the dispatch's Lua was aborted, at the outermost disarm of one
+    // that was; None otherwise.
+    Abort disarmExecutionGuard();
+    // DispatchGuard, for extensions: an extension's guarded scope is a
+    // dispatch like any other, and an abort that ends one is reported as a
+    // runtime_error naming its source (rate-limited as on_tick's are).
+    void enterDispatch() override;
+    void exitDispatch(const char* source) override;
     // Installed by the deadline timer, never at dispatch start.
     static void executionDeadlineHook(struct lua_State* L, struct lua_Debug* ar);
     // Installs executionDeadlineHook when the dispatch it was armed for is
@@ -546,7 +600,7 @@ private:
     void reportSlowDispatch(uint32_t elapsedUs);
     // Records a hard abort; the HARD_ABORT_LIMIT-th inside
     // HARD_ABORT_WINDOW_MS suspends the app (`app_throttled`).
-    void noteHardAbort();
+    void noteHardAbort(Abort why);
     // Removes the deadline hook from L unless the deadline has expired,
     // under the lock the timer installs hooks under, so a stale hook cannot
     // remove one the timer has just put back. True if it removed it.
@@ -554,9 +608,12 @@ private:
 
     // A hook set with lua_sethook covers one thread, so the guard follows the
     // thread that is running. coroutine.resume/wrap/close are wrapped to
-    // report each switch here; once the deadline has passed, the thread
-    // switched to is hooked before it runs. Takes the platform lock.
+    // report each switch here; once the deadline has passed, or the memory
+    // limit, the thread switched to is hooked before it runs. Takes the
+    // platform lock.
     void setRunningThread(struct lua_State* co);
+    // The part of it that is the same everywhere. Callers hold the lock.
+    void hookRunningThread(struct lua_State* co);
     // Replaces coroutine.resume/wrap/close and xpcall with the guard-aware
     // versions below. Called once, from setupLuaEnvironment().
     void installExecutionGuardWrappers();
@@ -564,6 +621,23 @@ private:
     static int luaTrackedWrap(struct lua_State* L);
     static int luaGuardedXpcall(struct lua_State* L);
     static int luaGuardedMessageHandler(struct lua_State* L);
+
+    // ── The app's memory (SandboxConfig::appMemoryBytes) ──
+    // Fixes the limit on what the Lua heap may hold: what it holds now, with
+    // no app loaded, plus the app's share. Called once, from setup().
+    void fixAppMemoryCeiling();
+    // The heap's notice that a dispatch has gone past the limit; called from
+    // inside an allocation. It puts memoryHook on the running thread.
+    static void appMemoryPassed(void* sandbox);
+    // Runs at the dispatch's next instruction: collects, and if the app still
+    // holds too much raises there, and at every instruction after it.
+    static void memoryHook(struct lua_State* L, struct lua_Debug* ar);
+    size_t _appMemoryCeiling = 0;   // bytes of Lua heap; 0 = no limit
+    // How the dispatch that is running stands: past the limit and still to be
+    // collected for, or out of memory, which ends it. Only the loop task
+    // reads and writes it.
+    enum class Memory : uint8_t { Fine, Passed, Out };
+    Memory _memory = Memory::Fine;
 
     // Nesting depth of armExecutionGuard/disarmExecutionGuard pairs.
     uint8_t _dispatchDepth = 0;
@@ -595,6 +669,8 @@ private:
     static constexpr unsigned long HARD_ABORT_WINDOW_MS = 30000;
     unsigned long _hardAbortMs[HARD_ABORT_LIMIT] = {};
     uint8_t _hardAbortCount = 0;
+    // Which of them were for want of memory: a bit each, the latest lowest.
+    uint8_t _hardAbortMemoryBits = 0;
 #ifdef ESP_PLATFORM
     portMUX_TYPE _deadlineMux = portMUX_INITIALIZER_UNLOCKED;
 #else
@@ -613,8 +689,9 @@ private:
     // channel sender is a C closure handed into that env — no app path to
     // it exists. Hook contract (all optional, looked up in the framework
     // env after its chunk runs):
-    //   framework_install()        — before each app chunk: (re)install the
-    //                                framework's app-facing API into _G
+    //   framework_install(env)     — before each app chunk: (re)install the
+    //                                framework's app-facing API into env,
+    //                                the app's fresh environment
     //   framework_tick(ctx, dt)    — before the app's on_tick
     //   framework_event(ctx, e)    — before the app's on_event; return
     //                                true to consume (app never sees it)
@@ -635,7 +712,7 @@ private:
     void setupFramework();       // boot: slot blob if valid, else built-in
     void handleFrameworkMessage(JsonDocument& doc);
     void refreshFrameworkHooks();
-    bool callFrameworkNoArg(int ref, const char* what);
+    bool callFrameworkHook(int ref, const char* what, bool passAppEnv = false);
     void callFrameworkTick(unsigned long dt_ms);
     static int luaRuntimeSend(struct lua_State* L);
 
@@ -710,7 +787,8 @@ private:
     // App persistence
     PersistentStore* _store = nullptr;
     bool _lastInitOk = false;   // set by compileApp via callInit()
-    bool loadAppInternal(const char* luaCode, bool persistOnSuccess);
+    bool loadAppInternal(const char* luaCode, const char* storeNs,
+                         bool persistOnSuccess);
 
     String _idleScreenTitle;   // optional top line on the idle screen (see setIdleScreenTitle)
 
@@ -873,13 +951,15 @@ private:
     // iff it currently holds a function — used by loadChunk so a chunk's
     // redefinition reaches the dispatchers, which call cached refs.
     void refreshLifecycleRef(const char* global, int& ref);
+    // All three, under lua_pcall (the registry may have to grow): its status,
+    // with the error on the stack.
+    int refreshLifecycleRefs();
     bool callInit();  // true if init ran without error (or no init function)
     void callOnTick(unsigned long dt_ms);
     void processNextEvent();
-    // Push the Lua event table for `e` (envelope + data + driver shadow);
-    // pushes exactly one value on success, nothing when the payload is
-    // unparseable (the event drops).
-    bool pushEventTable(const Event& e);
+    // Push the Lua event table for `e` (envelope + data + driver shadow),
+    // whose payload has been parsed into `data`.
+    void pushEventTable(const Event& e, JsonObjectConst data);
     // Sets ctx.generation_id on the table at stack top — only when the app
     // load carried a server-stamped generationId (Lua sees nil otherwise).
     void pushCtxGenerationId();
@@ -915,8 +995,9 @@ private:
     uint8_t _timeDeprecationsWarned = 0;
     // The `datetime` module: Lua (ResidentDatetime.h) over C primitives,
     // installed as a stub that loads on first touch. Re-installed at every
-    // app load, so an app that never touches it pays nothing.
-    void installDatetime();
+    // app load, into the app's environment, so an app that never touches it
+    // pays nothing; once at setup into _G, for the framework.
+    void installDatetime(bool intoAppEnv);
     static void loadDatetime(lua_State* L, int moduleIdx);
     static int lua_datetime_stub_index(lua_State* L);
     static int lua_datetime_stub_call(lua_State* L);

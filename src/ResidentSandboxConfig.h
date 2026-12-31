@@ -39,6 +39,8 @@ using TelemetryCallback = std::function<void(const char* json)>;
 #define RESIDENT_HAS_AP_NAME_CONFIG 1
 // Feature test for SandboxConfig::wifiPortalHoldMs.
 #define RESIDENT_HAS_WIFI_PORTAL_HOLD 1
+// Feature test for SandboxConfig::appMemoryBytes.
+#define RESIDENT_HAS_APP_MEMORY_LIMIT 1
 
 struct SandboxConfig {
   // Identifies the physical board (used for AP name and protocol path
@@ -173,6 +175,19 @@ struct SandboxConfig {
   // 0 = no arena. On an ESP32 without PSRAM there is never an arena: a
   // region would be most of the internal heap.
   uint8_t luaArenaRegions = 8;
+
+  // How much memory an app may hold in the Lua heap, in bytes on top of what
+  // the sandbox itself holds there when setup() ends. A dispatch that takes
+  // more is stopped at its next Lua instruction: the garbage is collected,
+  // and if the app still holds more than this, the dispatch is aborted as
+  // one past its deadline is (`runtime_error`, "not enough memory (limit N
+  // KB)"; the third abort inside 30 s suspends the app). Without a limit an
+  // app that keeps a little more with every tick ends up with all the memory
+  // there is, and the network, which needs some for each message, goes
+  // before the app does. Set it to what the board has free with no app
+  // loaded, less what the rest needs while one runs. A single call may go
+  // past it by a quarter before Lua is refused a block. 0 = no limit.
+  size_t appMemoryBytes = 0;
 
   // math.sin and math.cos reduce a large argument (|x| between 200 and 2^20)
   // themselves on an ESP32 (ResidentFastTrig.h), where newlib takes about

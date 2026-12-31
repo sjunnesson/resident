@@ -47,11 +47,12 @@ void loop()  { sandbox.loop(); }
 | `persistApps` | `bool` | `true` | Save the last successfully-loaded app to flash and restore it on boot. Set to `false` to disable for a build. |
 | `gateTickOnConnection` | `bool` | `false` | Pause `on_tick` and event dispatch while disconnected. The default is offline-first: the app keeps running; only network sends wait. |
 | `tickIntervalMs` | `uint16_t` | `100` | How often `on_tick` (and a winning overlay's `onDraw`) runs, in ms. A board whose display and CPU keep up can tick faster: `33` for ~30 FPS. Apps get the real gap as `dt_ms`; one that moves a fixed step per tick runs faster on such a board. `0` means the default. |
-| `openUnsafeLibs` | `bool` | `false` | Give the app environment the full Lua stdlib. The default removes `os`/`io`/`package`/`require`/`load`/`dofile`/`loadstring`/`loadfile`/`debug` and `string.dump`. Setting it gives apps `load` with its default mode, which loads binary chunks: only for builds whose apps are trusted. Either way, `setmetatable`, `getmetatable` and `collectgarbage` are the narrowed versions in `src/ResidentAppBaseLib.h`: no `__gc` metatables, no userdata metatables, no lasting collector changes. |
-| `freshAppEnvironment` | `bool` | `true` | Reset app globals to the runtime baseline on every `loadApp` — nothing from the previous app survives except the store slot. Set `false` for builds whose apps need globals to persist across loads. |
-| `executionDeadlineMs` | `uint32_t` | `1000` | Per-dispatch **wall-clock** hard deadline, in milliseconds (init / one tick / one event / one chunk / each framework hook). No Lua hook is installed at dispatch start; a one-shot timer installs a stopping hook once the deadline passes. Over-deadline aborts the dispatch with a `runtime_error` (`execution deadline exceeded (N ms)`); the app survives, and the hook keeps raising until the dispatch returns, in every coroutine. The third abort inside 30 s suspends the app (`app_throttled`). Available on every platform; `0` = no hard guard. |
+| `openUnsafeLibs` | `bool` | `false` | Give the app environment the full Lua stdlib. The default removes `os`/`io`/`package`/`require`/`load`/`dofile`/`loadstring`/`loadfile`/`debug` and `string.dump`. Setting it gives apps `load` with its default mode, which loads binary chunks: only for builds whose apps are trusted. Either way, `setmetatable`, `getmetatable` and `collectgarbage` are the narrowed versions in `src/ResidentAppBaseLib.h`: no `__gc` metatables, no userdata metatables, no lasting collector changes. With the unsafe libraries open the app can reach the global table itself (`debug`, `load`'s default environment, `package.loaded`), so the [app environment](#the-app-environment) is no boundary. |
+| `freshAppEnvironment` | `bool` | `true` | Give every `loadApp` a fresh [app environment](#the-app-environment) built from the pristine globals — nothing from the previous app survives except the store slot. Set `false` for builds whose apps need globals to persist across loads: the previous app's environment then carries over. |
+| `executionDeadlineMs` | `uint32_t` | `1000` | Per-dispatch **wall-clock** hard deadline, in milliseconds (init / one tick / one event / one chunk / each framework hook / each extension's guarded scope, such as one LVGL pump). No Lua hook is installed at dispatch start; a one-shot timer installs a stopping hook once the deadline passes. Over-deadline aborts the dispatch with a `runtime_error` (`execution deadline exceeded (N ms)`); the app survives, and the hook keeps raising until the dispatch returns, in every coroutine. The third abort inside 30 s suspends the app (`app_throttled`). Available on every platform; `0` = no hard guard. |
 | `executionSoftDeadlineMs` | `uint32_t` | `0` | Per-dispatch **wall-clock** soft deadline, in milliseconds. A dispatch that outlives it is reported — a rate-limited `[WARN]` line (`log.warn`'s) plus a `slow_dispatch` telemetry event — and allowed to finish. Measured at disarm, so it also covers time spent inside a blocking C binding, where no Lua hook fires. Independent of `executionDeadlineMs` and available on every platform; `0` = no reporting. |
 | `luaArenaRegions` | `uint8_t` | `8` | How many 256 KB regions of PSRAM the Lua heap's small-object arena may hold (`ResidentSlabAlloc.h`). Blocks of up to 512 bytes come from it, with no lock and no per-object header; larger ones, and everything past the cap, from the system allocator. A region is taken when needed and returned when it empties. `0` = no arena. Ignored on an ESP32 without PSRAM, which never has one. |
+| `appMemoryBytes` | `size_t` | `0` | How much memory an app may hold in the Lua heap, on top of what the sandbox itself holds there when `setup()` ends. An app that holds more once its garbage is collected has its dispatch aborted (`not enough memory (limit N KB)`), and the third abort inside 30 s suspends it. Set it to what the board has free with no app loaded, less what the rest needs while one runs. `0` = no limit. See [App memory](#app-memory). |
 | `fastTrig` | `bool` | `true` | On an ESP32, `math.sin`/`math.cos` reduce an argument between 200 and 2^20 in magnitude themselves (`ResidentFastTrig.h`), where newlib is about twenty times slower than for a small one. Within 2 ulp of the true value, so not always newlib's float. `false` = newlib's results bit for bit. No effect on a host build. |
 | `framework` | `std::optional<FrameworkConfig>` | unset | Embed a framework module: `{name, version, source}` — privileged Lua the sandbox hosts outside the app (see [Framework modules](#framework-modules)). |
 | `systemButton` | `Resident::SystemButton*` | `nullptr` | Optional button the runtime polls to skip the boot countdown (and, via `onSystemButtonHold`, a runtime hold gesture). Held through boot, it opens the WiFi setup portal (`wifiPortalHoldMs`). Implement `Resident::SystemButton` and pass a pointer here. |
@@ -272,7 +273,7 @@ sandbox.setEventSink([](JsonDocument& doc) {
 ### Sandbox controls
 
 ```cpp
-sandbox.loadApp(luaCode);              // compile and run a Lua source string
+sandbox.loadApp(luaCode[, storeNs]);   // compile and run a Lua source string (storeNs: whose `store` it gets)
 sandbox.loadChunk(luaChunk);           // run a chunk in the RUNNING app's state (surgical update)
 sandbox.sendAppEvent(name, dataJson[, channel]); // queue an event to the running app (default channel "driver")
 sandbox.onMessageWithChannel(name, cb); // register a channel slot (see Channel routing)
@@ -301,6 +302,7 @@ sandbox.stopMicStream();               // stop streaming
 sandbox.isMicStreaming();              // true while streaming
 sandbox.setMicStreamSink(fn);          // override the binary frame sink
 sandbox.generationId();                // const String& — ID of the last loaded app
+sandbox.storeNamespace();              // const String& — whose `store` is loaded
 sandbox.setTelemetryCallback(cb);      // wire telemetry JSON to your transport
 sandbox.clearPersistedApp();           // wipe the saved app from the persistent store (and any quarantine)
 sandbox.isAppQuarantined();            // true while a crashing app is held back
@@ -420,6 +422,7 @@ Include with:
 | `onAppReset()` | no-op | Called before each new app is compiled |
 | `onAppRunning(bool running)` | no-op | Called when an app starts or resumes (`true`), and when it stops or is suspended (`false`) |
 | `runsWithoutApp() const` | `false` | `update()` runs every loop for the system roles and, for any other extension, only while an app is loaded. Answer `true` to be updated with no app too, for work of the firmware's own (`LvglModule` does once a [system layer](#the-system-layer) is in use) |
+| `setDispatchGuard(DispatchGuard* guard)` | no-op | Hands over the sandbox's execution guard, before `begin()`. An extension that calls app Lua from its own C code keeps it for a `GuardedDispatch` (see [The execution guard](#the-execution-guard)) |
 
 ### Idempotent early init
 
@@ -922,6 +925,26 @@ Core ships the overlay *mechanism* and no concrete overlays; the running app is 
 
 Apps run inside the sandbox Lua state. The sandbox provides built-in globals and modules; drivers add their own globals via `registerModule`.
 
+### The app environment
+
+One Lua state serves every app and the framework, but each app runs in an environment of its own: the `_ENV` of its chunk, of every chunk sent to it, and of every function they define. `loadApp` builds it from the global table as setup left it (the *pristine* globals): every baseline global, a copy of each library and module table (and of the plain tables inside a module, its constants), and `_G`, which is the environment itself. So:
+
+- An app's changes are its own. `pairs = f`, `string.format = f` or `mymodule.fn = f` reach neither the next app nor the framework, and `function string.trim(s) ... end` works with `s:trim()` in the app that defines it: the string metatable's `__index` is the running app's `string`.
+- The shared metatables are locked: `getmetatable("")` and `getmetatable(mymodule)` answer `false`, and `setmetatable` refuses to replace them. A module's copy keeps the original's metatable, so a fallthrough still works.
+- Nothing in the global table changes after setup. The framework environment, the `datetime` module and a module written in Lua read it, so an app cannot steer them through a global.
+
+A copy is shallow beyond a module's plain tables: a table inside a module that has a metatable, and anything a module function returns, is the module's own and shared between apps.
+
+**A global a driver gives the app** goes in the running app's environment, from `#include <ResidentAppEnv.h>`:
+
+| Function | Does |
+|----------|------|
+| `Resident::setAppGlobal(L, name)` | `env[name] =` the value on top of the stack (popped either way); `false` before the first app load |
+| `Resident::getAppGlobal(L, name)` | Pushes `env[name]`, or nil; returns its type |
+| `Resident::pushAppEnv(L)` | Pushes the environment, or nil |
+
+They work from any `lua_State` of the sandbox and read and write raw, so a metatable the app gives its environment is never called. `lua_setglobal` writes the pristine globals, which no app reads. Every app gets a fresh environment, so a driver puts its global back for each app, from a hook that runs for each one (a widget installer on bind, a sensor's `update()`).
+
 ### App callbacks
 
 At least one of these globals must be defined in the loaded Lua source. If none are found, the app is rejected.
@@ -1049,7 +1072,7 @@ Handle methods (colon-call), matching LovyanGFX names/argument orders: `fillScre
 
 ### `lvgl` module (optional)
 
-Retained-mode UI from Lua — LVGL 9 through the [Inanimate luavgl fork](https://github.com/inanimate-tech/luavgl)'s display-scoped binding. Present only when the firmware names registered panel targets in an `LvglModule` and lists it in `SandboxConfig::extensions`. Opt-in like the lgfx module, with an extra requirement: the board's own build must supply LVGL and luavgl (`lib_deps`). There is **no glue driver to write**: the module owns `lv_init`, the `millis` tick source, the `lv_display_t` over the board's [`PanelTarget`](#residentrendertargets), its draw buffers, the flush callback, the `lv_timer_handler` pump and the app-reset tree wipe. See `examples/m5stick-demo`'s `m5stick-lvgl` env for the full wiring.
+Retained-mode UI from Lua — LVGL 9 through the [Inanimate luavgl fork](https://github.com/inanimate-tech/luavgl)'s display-scoped binding. Present only when the firmware names registered panel targets in an `LvglModule` and lists it in `SandboxConfig::extensions`. Opt-in like the lgfx module, with an extra requirement: the board's own build must supply LVGL and luavgl (`lib_deps`). There is **no glue driver to write**: the module owns `lv_init`, the `millis` tick source, the `lv_display_t` over the board's [`PanelTarget`](#residentrendertargets), its draw buffers, the flush callback, the `lv_timer_handler` pump (run under the execution guard, so every luavgl callback is held to the dispatch deadline: see [The execution guard](#the-execution-guard)) and the app-reset tree wipe. See `examples/m5stick-demo`'s `m5stick-lvgl` env for the full wiring.
 
 ```cpp
 #include <ResidentLvglModule.h>   // not pulled in by Resident.h
@@ -1110,7 +1133,9 @@ An app-scoped **persistent** KV slot of scalars — state here survives `loadApp
 | `store.clear()` | — | Empty the slot |
 | `store.remaining()` | integer | Bytes left in the persisted budget (0 when at/over) |
 
-**Scoping / reset policy:** the slot is namespaced by an app identity the server provides on the load message — `{channel:"system", type:"app", code:"...", storeNs:"<id ≤32 chars>"}`. Loading with the **same** `storeNs` preserves the slot; a **different** `storeNs` clears it first (persisted immediately); missing `storeNs` uses the shared default namespace `"app"`. The namespace is persisted alongside the data, so the policy holds across reboots. Direct C++ `loadApp()` calls leave the namespace unchanged.
+**Scoping / reset policy:** the slot is namespaced by an app identity the server provides on the load message — `{channel:"system", type:"app", code:"...", storeNs:"<id ≤32 chars>"}`. Loading with the **same** `storeNs` preserves the slot; a **different** `storeNs` clears it first (persisted immediately); missing `storeNs` uses the shared default namespace `"app"`. The namespace is persisted alongside the data, so the policy holds across reboots. A direct C++ `loadApp(code)` leaves the namespace unchanged; `loadApp(code, storeNs)` works as the message does. A load that is refused (a [quarantined](#app-quarantine) app) changes nothing.
+
+On a device whose persistent store [keeps a set for every app](#a-set-of-values-per-app), a different `storeNs` clears nothing: the values of the app that leaves are put by under its name, and the app that comes finds its own.
 
 **Budget:** total persisted size (namespace + keys + values, serialized) is capped at `RESIDENT_STORE_JSON_MAX` (default 2048 bytes, build-flag overridable).
 
@@ -1294,6 +1319,21 @@ Config fields related to persistence:
 
 Send `{"type":"forget"}` (or call `clearPersistedApp()`) to wipe the saved app.
 
+#### A set of values per app
+
+The default store keeps the Lua [`store`](#store-module) of one app, so an app that takes another's place clears its values. A custom `PersistentStore` with more room, such as a file system, can keep a set for every app by overriding three methods:
+
+```cpp
+bool storesPerApp() override { return true; }   // asked once, in setup()
+bool saveStoreFor(const char* ns, const char* json, size_t len) override;
+String loadStoreFor(const char* ns) override;   // the blob as it was saved, or an empty String
+```
+
+- `ns` is the app's `storeNs`: at most 32 characters, but any characters, so hash or escape it before it names a file. The blob holds the name as well, and a blob whose name is another app's is not used, so two names with one hash cost values, never mix them.
+- A set is written when the app changed something, by the same debounce as ever. Switching apps writes nothing by itself.
+- `saveStore`/`loadStore` then keep only `{"ns":"..."}`, the name of the saved app, so that after a reboot it starts with its own values even where another app was loaded last. A device that gains `storesPerApp()` with a firmware update moves the set it finds there to its own place, once.
+- How many sets are kept, and which one goes when there are too many, is the store's to decide.
+
 #### App quarantine
 
 A saved app that crashes the device would otherwise crash it again on every boot. The sandbox counts the crashes and stops running an app that keeps causing them.
@@ -1349,7 +1389,7 @@ Every telemetry emission goes out TWO ways:
 | `runtime_error` | A Lua callback threw an error. `on_tick` errors are rate-limited (see [Limits](#limits)); `init` and `on_event` errors are emitted immediately. |
 | `log_error` | App called `log.error(msg)` |
 | `slow_dispatch` | A dispatch outlived `executionSoftDeadlineMs`; `data.error` says how long it took. Rate-limited (see [Limits](#limits)) |
-| `app_throttled` | The app ran into the hard deadline three times inside 30 s and was suspended (see [The execution guard](#the-execution-guard)) |
+| `app_throttled` | The app ran into the hard deadline or out of memory three times inside 30 s and was suspended (see [The execution guard](#the-execution-guard) and [App memory](#app-memory)) |
 | `app_restored` | A persisted app was successfully restored on boot |
 | `persist_load_failed` | A persisted app failed to load on boot and was discarded |
 | `persist_too_big` | An app was too large to save to the persistent store |
@@ -1401,13 +1441,13 @@ fw.source = MYFW_LUA;      // the built-in copy (cold-start default)
 cfg.framework = fw;
 ```
 
-**The environment boundary.** The framework chunk runs in a private environment whose `__index` is `_G`: it reads every baseline global, but its own assignments stay local — app code cannot reach them. Writing through `_G` is the explicit app-facing act: `_G.api = {...}` installs API for apps. The environment also holds the one capability apps never get: `runtime.send(name, data, opts?)` — the control-plane mirror of `events.send` (same queue, same three-state return), publishing on `channel:"runtime"`. Hosts can therefore trust runtime-channel traffic: no app-level code can forge it. In the other direction, an incoming frame reaches the runtime plane only through `handleRuntimeMessage`, never by stamping `channel:"runtime"` on a frame handed to `handleAppMessage` (see [Channel routing](#channel-routing)).
+**The environment boundary.** The framework chunk runs in a private environment whose `__index` is `_G`: it reads every baseline global, but its own assignments stay local — app code cannot reach them. `_G` here is the pristine global table, which no app can write (each app runs in an [app environment](#the-app-environment) of its own), so an app cannot steer the framework by replacing `pairs` or `string.format`. Installing API for apps is the explicit act of `framework_install(env)`: `env.api = {...}` puts it in the environment of the app about to load. (A framework that writes `_G.api` instead puts it where no app sees it.) The one route an app still shares with the framework is the string metatable, whose `__index` is the running app's `string`: framework code should call `string.*` functions it captured at load (`local s_sub = string.sub`), never `s:sub()`. The environment also holds the one capability apps never get: `runtime.send(name, data, opts?)` — the control-plane mirror of `events.send` (same queue, same three-state return), publishing on `channel:"runtime"`. Hosts can therefore trust runtime-channel traffic: no app-level code can forge it. In the other direction, an incoming frame reaches the runtime plane only through `handleRuntimeMessage`, never by stamping `channel:"runtime"` on a frame handed to `handleAppMessage` (see [Channel routing](#channel-routing)).
 
 **Lifecycle hooks** (all optional; looked up in the framework env after its chunk runs):
 
 | Hook | When | Contract |
 |------|------|----------|
-| `framework_install()` | Before each app chunk runs (after the fresh-environment reset) | (Re)install the framework's app-facing API into `_G` |
+| `framework_install(env)` | Before each app chunk runs (after the app's environment is built) | (Re)install the framework's app-facing API into `env`, the app's environment |
 | `framework_tick(ctx, dt_ms)` | Every tick, before the app's `on_tick` | Same ctx shape as app callbacks |
 | `framework_event(ctx, e)` | Every event, before the app's `on_event` | Return `true` to consume — the app never sees it |
 | `framework_app_loaded()` | After an app loads successfully | — |
@@ -1420,7 +1460,7 @@ Errors in framework hooks are contained like app errors (`runtime_error`, dispat
 
 ## The execution guard
 
-Every protected Lua call — `init`, one tick, one event, one chunk, each framework hook — runs inside an arm/disarm pair. Exceeding the guard aborts *that dispatch* with a `runtime_error`; the app and the device carry on. Nested protected calls share the outermost dispatch's guard, so an inner call never gets a fresh deadline.
+Every protected Lua call — `init`, one tick, one event, one chunk, each framework hook, each extension's guarded scope (below) — runs inside an arm/disarm pair. Exceeding the guard aborts *that dispatch* with a `runtime_error`; the app and the device carry on. Nested protected calls share the outermost dispatch's guard, so an inner call never gets a fresh deadline.
 
 `SandboxConfig::executionDeadlineMs` is the hard guard: a wall-clock deadline in milliseconds, defaulting to `1000`, with `0` leaving the dispatch unguarded. It is available on every platform — a one-shot `esp_timer` on device, a worker thread on host.
 
@@ -1435,11 +1475,38 @@ Once installed, the hook raises on every instruction until the dispatch returns,
 - A Lua `xpcall` message handler is not called once the deadline has passed. The error passes through as it is. Otherwise each handler would raise inside the raise that called it, nesting C frames until Lua's C-stack limit. A C handler such as `debug.traceback` is still called.
 - Coroutines are covered too. A Lua hook belongs to one thread, so the sandbox wraps `coroutine.resume`, `coroutine.wrap` and `coroutine.close` to track which thread is running. The timer hooks that thread, and a coroutine resumed after the deadline is hooked before it runs. This holds wherever the coroutine was created: before the dispatch, during it, or inside another coroutine.
 
-**Throttling.** An app that keeps running into the deadline costs the loop a whole deadline every time. The third hard abort inside 30 seconds (`HARD_ABORT_LIMIT` inside `HARD_ABORT_WINDOW_MS`) suspends the app with `suspendApp()`. It emits an `app_throttled` telemetry event and a `[WARN]` line. The app stays suspended until the next app load or a `resumeApp()`; overlay churn does not resume it. Each app load clears the count.
+**Extensions that call app Lua.** An extension can run app Lua from its own C code, outside any of the sandbox's calls: a graphics library's timer, animation, event and input callbacks, or a widget's per-frame function, all run from the extension's `update()`. That is app code too. The sandbox hands every extension a `DispatchGuard` before `begin()` (`Extension::setDispatchGuard`), and the extension holds a `GuardedDispatch` (`ResidentGuardedDispatch.h`) over the stretch of C code that may call into Lua:
+
+```cpp
+void update() override {
+  Resident::GuardedDispatch dispatch(_guard, "mylib");
+  mylib_run_callbacks();
+}
+```
+
+The scope is one dispatch with one deadline, however many callbacks run inside it, so N runaway callbacks cost one deadline rather than N: once it has passed, the callback that is running stops at its next instruction and each later one at its first. The C code must reach Lua only through a protected call (`lua_pcall`), so that the abort ends inside that call and the library sees an ordinary failed call; nothing longjmps out of the library. A scope the deadline ended is reported once, as a `runtime_error` naming the source (`mylib: execution deadline exceeded (N ms)`, rate-limited like `on_tick`'s), and counts toward throttling like an aborted tick. Scopes nest, joining the outermost dispatch. `LvglModule` runs each `lv_timer_handler` pump as one such scope (source `lvgl`), so every luavgl callback and every widget's per-frame Lua runs under the deadline; its 5 ms period check comes first, so a loop pass that does not pump arms nothing.
+
+**Throttling.** An app that keeps running into the deadline costs the loop a whole deadline every time, and one that has [run out of memory](#app-memory) will again. The third hard abort of either kind inside 30 seconds (`HARD_ABORT_LIMIT` inside `HARD_ABORT_WINDOW_MS`) suspends the app with `suspendApp()`. It emits an `app_throttled` telemetry event and a `[WARN]` line (`3 hard aborts in 30 s; app suspended`, or `3 hard aborts in 30 s (2 out of memory); app suspended`). The app stays suspended until the next app load or a `resumeApp()`; overlay churn does not resume it. Each app load clears the count.
 
 `executionSoftDeadlineMs` is independent of it and available on every platform. Elapsed time is compared against it at disarm. A dispatch that outlives it is allowed to finish, and is reported in two ways: on the `[WARN]` line `log.warn` writes to, and as a `slow_dispatch` telemetry event. Reports are rate-limited to `SLOW_DISPATCH_MAX_BURST`, then one per `SLOW_DISPATCH_COOLDOWN`. Nothing is aborted.
 
 **What the guard does not bound.** The hard deadline cannot interrupt a dispatch blocked inside a C binding — no Lua instruction executes, so no hook fires. Only the soft deadline sees that time, and only once the binding has returned. Both limits measure elapsed wall-clock time rather than CPU time, so a dispatch held off by a higher-priority task overshoots by however long it was descheduled and aborts when the Lua task next runs. Nothing bounds the total across one `loop()` iteration: each protected call arms its own guard, so a single iteration can spend several deadlines.
+
+## App memory
+
+Lua's heap is the device's: an app that keeps a little more with every tick ends up with all the memory there is. Long before Lua is refused a block, the network has none left for a message. `SandboxConfig::appMemoryBytes` is a limit on what an app may hold:
+
+```cpp
+config.appMemoryBytes = 2 * 1024 * 1024;
+```
+
+It counts every byte the Lua state has asked for, over what the sandbox held when `setup()` ended (its libraries, the modules, the framework); `setup()` logs both. It does not count what an app has a driver or a library allocate elsewhere, such as LVGL's own objects.
+
+The limit is on while a dispatch runs, and works like the deadline. The block that goes past it is granted, and the dispatch is stopped at its next Lua instruction. There the garbage is collected. An app that now fits runs on and never knows. One that does not is aborted with `not enough memory (limit N KB)` and the line it got to, in `init`, a tick, an event, a chunk or an extension's guarded scope, and in every coroutine; no `pcall` catches its way past it. The abort counts toward [throttling](#the-execution-guard), so an app with a leak is suspended at its third, and the next app has the memory again.
+
+Granting the block is what lets an app that throws much away run under a limit near what it holds: Lua collects and asks again for its own objects, but `string.rep`, `table.concat` and `string.format` take the first refusal for the last word. It also keeps the error out of the middle of a driver's C++, which Lua would leave with a `longjmp`. What one C call can take before the next instruction is bounded: a block that would go more than a quarter of `appMemoryBytes` past the limit is refused where it is asked for, as a plain Lua `not enough memory`, which an app may catch.
+
+With or without a limit, a device that is out of memory fails the dispatch and not itself. The tables passed to a callback, the app's environment and its lifecycle references are built inside protected calls, and an error that says `not enough memory` counts as a hard abort like the limit's. Should Lua raise outside a protected call after all, the serial log says so (`Resident::Sandbox: Lua panic: ...`) before Lua aborts.
 
 ## Writing a Driver
 
@@ -1628,6 +1695,7 @@ ESP-IDF CMake component graph.
 | `RESIDENT_EVENT_NAME_MAX` | `31` bytes | Longest event name; `Event::name` holds it and its NUL. `publishEventEx` drops a longer name, an empty one, one with a control character, or one that is not UTF-8; an incoming event with a longer name is dropped and counted; a driver event name longer than this is truncated. Not a build flag: every device on a network must agree |
 | `SandboxConfig::executionDeadlineMs` | `1000` | Wall-clock milliseconds per dispatch before abort (`0` = no hard guard) |
 | `SandboxConfig::executionSoftDeadlineMs` | `0` | Wall-clock milliseconds per dispatch before reporting (`0` = no reporting) |
+| `SandboxConfig::appMemoryBytes` | `0` | Bytes an app may hold in the Lua heap (`0` = no limit) |
 | `SLOW_DISPATCH_COOLDOWN` | `5000 ms` | Minimum interval between `slow_dispatch` reports after the initial burst |
 | `SLOW_DISPATCH_MAX_BURST` | `3` | `slow_dispatch` reports allowed before the cooldown applies |
 | `HARD_ABORT_LIMIT` | `3` | Hard aborts inside `HARD_ABORT_WINDOW_MS` that suspend the app (`app_throttled`) |
